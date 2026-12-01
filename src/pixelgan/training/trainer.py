@@ -689,6 +689,8 @@ class PixelGANTrainer:
             if self._output_mode == "palette_indexed"
             else 0.0
         )
+        if self._output_mode == "palette_indexed" and os.environ.get("PPGAN_ENT_FLOOR"):
+            lambda_entropy = max(lambda_entropy, float(os.environ["PPGAN_ENT_FLOOR"]))
 
         self.g_state, g_metrics = train_step_g(
             self.generator, self.discriminator,
