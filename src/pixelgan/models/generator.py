@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import Optional
 import math
+import os
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
@@ -506,6 +507,11 @@ class PixelArtGenerator(nn.Module):
             n_palette_colors=self.n_palette_colors,
             name="synthesis",
         )(ws, rng, train)  # [B, H, W, ...]
+
+        # Experiment: exact left-right mirror symmetry (ZzSprite sprites are all symmetric).
+        if os.environ.get("PPGAN_MIRROR") == "1":
+            half = images[:, :, : images.shape[2] // 2]
+            images = jnp.concatenate([half, half[:, :, ::-1]], axis=2)
 
         return images
 
