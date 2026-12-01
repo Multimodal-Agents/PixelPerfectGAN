@@ -98,7 +98,7 @@ class ToPaletteLogits(nn.Module):
         # generator prefers visible colours from the first step, not blank pages.
         def _init_bias(rng, shape):
             b = jnp.zeros(shape)
-            return b.at[0].set(-2.0)   # suppress transparent slot at init
+            return b.at[0].set(float(__import__("os").environ.get("PPGAN_SLOT0BIAS", "-2.0")))   # suppress transparent slot at init
 
         logits = logits + self.param("bias", _init_bias, (self.n_colors,))
         return logits  # [B, H, W, n_colors]
