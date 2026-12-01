@@ -94,13 +94,9 @@ class ToPaletteLogits(nn.Module):
 
         logits = modulated_conv2d(x, kernel, s, demodulate=False)
 
-        # Bias: slot 0 (transparent / background) starts suppressed so the
-        # generator prefers visible colours from the first step, not blank pages.
-        def _init_bias(rng, shape):
-            b = jnp.zeros(shape)
-            return b.at[0].set(-2.0)   # suppress transparent slot at init
-
-        logits = logits + self.param("bias", _init_bias, (self.n_colors,))
+        # Zero bias init. A -2 on slot 0 (old "blank page" workaround) locked G out of the
+        # background entirely on a 6000-sprite set; the blank pages came from the data bugs.
+        logits = logits + self.param("bias", nn.initializers.zeros, (self.n_colors,))
         return logits  # [B, H, W, n_colors]
 
 
