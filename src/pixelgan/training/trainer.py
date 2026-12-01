@@ -143,6 +143,7 @@ def train_step_d(
     palette: jnp.ndarray,              # [B, N, 3] per-sample palette (ignored in rgb mode)
     temperature: float,                # Softmax temperature for PaletteLookup
     output_mode: str,                  # "rgb" | "palette_indexed"  (static)
+    inst_sigma: float = 0.0,           # instance noise std on D inputs (traced)
 ) -> tuple[train_state.TrainState, dict]:
     """
     Discriminator training step.
@@ -173,6 +174,8 @@ def train_step_d(
     # Apply ADA augmentation
     real_aug = ada_augment(real_images, ada_p, aug_rng_real)
     fake_aug = ada_augment(fake_images, ada_p, aug_rng_fake)
+    real_aug = real_aug + inst_sigma * jax.random.normal(jax.random.fold_in(aug_rng_real, 3), real_aug.shape)
+    fake_aug = fake_aug + inst_sigma * jax.random.normal(jax.random.fold_in(aug_rng_fake, 3), fake_aug.shape)
 
     def d_loss_fn(d_params):
         real_logits = discriminator.apply({"params": d_params}, real_aug)
@@ -220,6 +223,7 @@ def train_step_g(
     output_mode: str,                 # "rgb" | "palette_indexed"  (static)
     lambda_entropy: float = 0.0,      # Slot entropy regularisation weight (decays over time)
     lambda_ms: float = 0.0,           # mode-seeking weight (static)
+    inst_sigma: float = 0.0,          # instance noise std on D inputs (traced)
 ) -> tuple[GANTrainState, dict]:
     """
     Generator training step.
@@ -251,6 +255,7 @@ def train_step_g(
 
         # Augment fake images before discriminating
         fake_aug = ada_augment(fake_images, ada_p, aug_rng)
+        fake_aug = fake_aug + inst_sigma * jax.random.normal(jax.random.fold_in(aug_rng, 3), fake_aug.shape)
 
         fake_logits = discriminator.apply(
             {"params": d_state.params}, fake_aug
@@ -651,6 +656,7 @@ class PixelGANTrainer:
 
         # ── Option A: palette & temperature ──────────────────────────────
         tau = get_palette_temperature(step, self._total_steps or 100_000)
+        inst_sigma = float(os.environ.get("PPGAN_INST_NOISE", "0")) * max(0.0, 1.0 - step / max(1, self._total_steps or 100_000))
         if os.environ.get("PPGAN_TAU"):
             tau = float(os.environ["PPGAN_TAU"])
         self._palette_temperature = tau
@@ -672,6 +678,7 @@ class PixelGANTrainer:
             self.ada_p, r1_gamma_scaled, apply_r1,
             d_rng,
             palette, tau, self._output_mode,
+            inst_sigma,
         )
 
         # ── Generator update ──────────────────────────────────────────────
@@ -701,6 +708,7 @@ class PixelGANTrainer:
             palette, tau, self._output_mode,
             lambda_entropy=lambda_entropy,
             lambda_ms=float(os.environ.get("PPGAN_MS", "0")),
+            inst_sigma=inst_sigma,
         )
 
         # EMA rampup and logs key off cur_kimg; it was never advanced, which pinned ema_beta at 0.
