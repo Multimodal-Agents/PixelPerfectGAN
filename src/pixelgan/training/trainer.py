@@ -266,6 +266,11 @@ def train_step_g(
 
     g_ema_vars = g_state.ema_vars
 
+    # MSGAN pairs must share a label, else the term just rewards the label difference.
+    if lambda_ms > 0 and condition is not None and os.environ.get("PPGAN_MS_SAMECOND") == "1":
+        _h = z.shape[0] // 2
+        condition = condition.at[_h:2 * _h].set(condition[:_h])
+
     def g_loss_fn(g_params):
         # mutable "ema" so the mapping net's w_avg (truncation centre) is actually tracked
         fake_output, new_vars = generator.apply(
