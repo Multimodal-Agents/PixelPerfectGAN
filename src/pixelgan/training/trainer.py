@@ -104,6 +104,22 @@ def ada_augment(
     rots = jnp.stack([jnp.rot90(images, r, axes=(1, 2)) for r in range(4)])  # [4,B,H,W,C]
     images = rots[k, jnp.arange(B)]
 
+    # Experiment: DiffAugment-style translation + cutout, always on, pixel-exact
+    # (integer roll; cutout fills with the rendered background colour (40,40,40)).
+    if os.environ.get("PPGAN_DIFFAUG") == "1":
+        H, W = images.shape[1], images.shape[2]
+        r4, r5, r6 = jax.random.split(jax.random.fold_in(rng, 11), 3)
+        m = max(1, H // 8)
+        sh = jax.random.randint(r4, (B, 2), -m, m + 1)
+        images = jax.vmap(lambda im, s: jnp.roll(im, (s[0], s[1]), axis=(0, 1)))(images, sh)
+        c = H // 4
+        cy = jax.random.randint(r5, (B,), 0, H - c + 1)
+        cx = jax.random.randint(r6, (B,), 0, W - c + 1)
+        yy = jnp.arange(H)[None, :, None]; xx = jnp.arange(W)[None, None, :]
+        box = (yy >= cy[:, None, None]) & (yy < cy[:, None, None] + c) & (xx >= cx[:, None, None]) & (xx < cx[:, None, None] + c)
+        bg = 40.0 / 127.5 - 1.0
+        images = jnp.where(box[..., None], bg, images)
+
     return images
 
 
