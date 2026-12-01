@@ -73,13 +73,12 @@ def ada_augment(
     """
     Apply random augmentations to images with probability p.
 
-    For pixel art we use only:
+    For pixel art we use only pixel-exact transforms:
       - Horizontal flip
-      - Vertical flip (less common, but helps)
-      - 90° rotations
-      - Color jitter (slight brightness/contrast)
+      - 90°/180°/270° rotations (with hflip this covers all 8 dihedral symmetries)
 
     We intentionally AVOID:
+      - Colour jitter (pushes pixels off the palette, and touched alpha in RGBA)
       - Blurring (destroys pixel art crispness)
       - Translation (affects pixel-perfect alignment)
       - Scaling (would need resize)
@@ -92,30 +91,18 @@ def ada_augment(
     Returns:
         Augmented images [B, H, W, C]
     """
-    rng1, rng2, rng3, rng4 = jax.random.split(rng, 4)
+    rng1, rng2, rng3 = jax.random.split(rng, 3)
     B = images.shape[0]
 
-    # Horizontal flip with prob p
     do_hflip = jax.random.uniform(rng1, (B,)) < p
-    images = jnp.where(
-        do_hflip[:, None, None, None],
-        images[:, :, ::-1, :],
-        images
-    )
+    images = jnp.where(do_hflip[:, None, None, None], images[:, :, ::-1, :], images)
 
-    # 90° rotation with prob p/2 (rarer for typical sprites)
-    do_rot = jax.random.uniform(rng2, (B,)) < (p * 0.5)
-    rotated = jnp.rot90(images, k=1, axes=(1, 2))
-    images = jnp.where(do_rot[:, None, None, None], rotated, images)
-
-    # Slight brightness jitter with prob p
-    do_bright = jax.random.uniform(rng3, (B,)) < p
-    bright_delta = jax.random.uniform(rng4, (B, 1, 1, 1), minval=-0.1, maxval=0.1)
-    images = jnp.where(
-        do_bright[:, None, None, None],
-        jnp.clip(images + bright_delta, -1.0, 1.0),
-        images
-    )
+    # Random multiple of 90 degrees (applied with prob p). Pure index permutations:
+    # every output pixel is an input pixel, so the palette and pixel grid survive.
+    do_rot = jax.random.uniform(rng2, (B,)) < p
+    k = jnp.where(do_rot, jax.random.randint(rng3, (B,), 1, 4), 0)
+    rots = jnp.stack([jnp.rot90(images, r, axes=(1, 2)) for r in range(4)])  # [4,B,H,W,C]
+    images = rots[k, jnp.arange(B)]
 
     return images
 
@@ -154,7 +141,7 @@ def train_step_d(
         z,
         condition,
         palette,
-        train=False,
+        train=True,
         rng=noise_rng,
         mutable=False,
     )
@@ -225,14 +212,15 @@ def train_step_g(
     g_ema_vars = g_state.ema_vars
 
     def g_loss_fn(g_params):
-        fake_output = generator.apply(
+        # mutable "ema" so the mapping net's w_avg (truncation centre) is actually tracked
+        fake_output, new_vars = generator.apply(
             {"params": g_params, "ema": g_ema_vars},
             z,
             condition,
             palette,
             train=True,
             rng=noise_rng,
-            mutable=False,
+            mutable=["ema"],
         )
         if output_mode == "palette_indexed":
             # palette_lookup is fully differentiable — gradients flow into G
@@ -252,13 +240,14 @@ def train_step_g(
             palette_logits=(fake_output if output_mode == "palette_indexed" else None),
             lambda_entropy=lambda_entropy,
         )
-        return losses["total"], {**losses, "fake_images": fake_images}
+        return losses["total"], ({**losses, "fake_images": fake_images}, new_vars.get("ema", g_ema_vars))
 
-    (loss, metrics), grads = jax.value_and_grad(g_loss_fn, has_aux=True)(
+    (loss, (metrics, new_ema_vars)), grads = jax.value_and_grad(g_loss_fn, has_aux=True)(
         g_state.params
     )
 
     g_state = g_state.apply_gradients(grads=grads)
+    g_state = g_state.replace(ema_vars=new_ema_vars)
 
     # Update EMA parameters
     new_ema = jax.tree_util.tree_map(
@@ -561,6 +550,8 @@ class PixelGANTrainer:
                 "step": step,
                 "cur_kimg": self.cur_kimg,
                 "ada_p": self.ada_p,
+                # inference.py needs the palette to turn argmax indices back into colours
+                "palette": None if self._last_palette is None else self._last_palette[0],
             }
             ckpt_dir = self.output_dir / "checkpoints" / f"step_{step:06d}"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -657,11 +648,11 @@ class PixelGANTrainer:
         z2 = jax.random.normal(z_rng2, (B, self.arch.z_dim))
         ema_beta = self._compute_ema_beta()
 
-        # Decay entropy regularisation weight to 0 over the first 15 000 steps.
+        # Decay entropy regularisation weight to 0 over the first half of the run (max 15k steps).
         # Early on it encourages crisp slot assignments; after that the GAN
         # gradient is strong enough and keeping it on drives pixels into the
         # transparent slot (blank outputs).
-        _entropy_warmup = 15_000
+        _entropy_warmup = min(15_000, max(1, (self._total_steps or 100_000) // 2))
         lambda_entropy = (
             0.05 * max(0.0, 1.0 - step / _entropy_warmup)
             if self._output_mode == "palette_indexed"
@@ -677,6 +668,9 @@ class PixelGANTrainer:
             palette, tau, self._output_mode,
             lambda_entropy=lambda_entropy,
         )
+
+        # EMA rampup and logs key off cur_kimg; it was never advanced, which pinned ema_beta at 0.
+        self.cur_kimg += B / 1000.0
 
         # Update ADA every ada_interval steps
         if step % tcfg.ada_interval == 0:
