@@ -65,6 +65,27 @@ class GANTrainState(train_state.TrainState):
 # ADA (Adaptive Discriminator Augmentation) — simple version
 # ---------------------------------------------------------------------------
 
+def _snap_st(images):
+    """Straight-through palette snap for RGB fakes: nearest palette colour forward, identity gradient."""
+    path = os.environ.get("PPGAN_SNAP_PALETTE")
+    if not path:
+        return images
+    import json as _json
+    pal = jnp.asarray(_json.load(open(path)), jnp.float32) / 127.5 - 1.0  # [N,3] uint8 -> [-1,1]
+    rgb = images[..., :3]
+    d = jnp.sum((rgb[..., None, :] - pal) ** 2, -1)
+    snapped = pal[jnp.argmin(d, -1)]
+    out = rgb + jax.lax.stop_gradient(snapped - rgb)
+    return out if images.shape[-1] == 3 else jnp.concatenate([out, images[..., 3:]], -1)
+
+
+def _dc(generator, condition):
+    """One-hot class labels for the projection discriminator (None when unconditional)."""
+    if condition is None or getattr(generator, "cond_type", "none") != "class":
+        return None
+    return jax.nn.one_hot(condition, generator.num_classes)
+
+
 def ada_augment(
     images: jnp.ndarray,    # [B, H, W, C]
     p: float,               # augmentation probability [0, 1]
@@ -176,7 +197,7 @@ def train_step_d(
             else:
                 fake_images = palette_lookup(fake_output, palette, temperature)
     else:
-        fake_images = fake_output
+        fake_images = _snap_st(fake_output)
     fake_images = jax.lax.stop_gradient(fake_images)
 
     # Apply ADA augmentation
@@ -186,8 +207,8 @@ def train_step_d(
     fake_aug = fake_aug + inst_sigma * jax.random.normal(jax.random.fold_in(aug_rng_fake, 3), fake_aug.shape)
 
     def d_loss_fn(d_params):
-        real_logits = discriminator.apply({"params": d_params}, real_aug)
-        fake_logits = discriminator.apply({"params": d_params}, fake_aug)
+        real_logits = discriminator.apply({"params": d_params}, real_aug, _dc(generator, condition))
+        fake_logits = discriminator.apply({"params": d_params}, fake_aug, _dc(generator, condition))
 
         losses = compute_d_loss(real_logits, fake_logits)
         total = losses["total"]
@@ -197,7 +218,7 @@ def train_step_d(
         if apply_r1:
             def d_logit_sum(images):
                 return jnp.sum(
-                    discriminator.apply({"params": d_params}, images)
+                    discriminator.apply({"params": d_params}, images, _dc(generator, condition))
                 )
             r1_grads = jax.grad(d_logit_sum)(real_aug)
             r1_penalty = jnp.mean(jnp.sum(r1_grads ** 2, axis=(1, 2, 3)))
@@ -259,14 +280,14 @@ def train_step_g(
                 fake_output = fake_output + jax.random.gumbel(jax.random.fold_in(noise_rng, 7), fake_output.shape)
             fake_images = palette_lookup(fake_output, palette, temperature)
         else:
-            fake_images = fake_output
+            fake_images = _snap_st(fake_output)
 
         # Augment fake images before discriminating
         fake_aug = ada_augment(fake_images, ada_p, aug_rng)
         fake_aug = fake_aug + inst_sigma * jax.random.normal(jax.random.fold_in(aug_rng, 3), fake_aug.shape)
 
         fake_logits = discriminator.apply(
-            {"params": d_state.params}, fake_aug
+            {"params": d_state.params}, fake_aug, _dc(generator, condition)
         )
 
         losses = compute_g_loss(
@@ -425,10 +446,12 @@ class PixelGANTrainer:
         dummy_img = jnp.zeros((B, H, W, C))
 
         # Initialize generator (pass rng so noise_scale params are created)
+        _cond = self.arch.cond_type == "class"
+        dummy_c = jnp.zeros((B,), jnp.int32) if _cond else None
         g_vars = self.generator.init(
             {"params": g_rng},
             dummy_z,
-            None,
+            dummy_c,
             train=True,
             rng=jax.random.PRNGKey(0),
         )
@@ -437,6 +460,7 @@ class PixelGANTrainer:
         d_vars = self.discriminator.init(
             {"params": d_rng},
             dummy_img,
+            jax.nn.one_hot(dummy_c, self.arch.num_classes) if _cond else None,
         )
 
         # Build optimizers
@@ -516,7 +540,8 @@ class PixelGANTrainer:
                 sample_palettes_np  = np_.tile(self._last_palette, (reps, 1, 1))[:n_samples]
                 sample_palettes_jnp = jnp.array(sample_palettes_np)
 
-            images = generate_samples(self.generator, self.g_state, z, None, gen_rng,
+            _sc = (jnp.arange(n_samples, dtype=jnp.int32) * 7) % self.arch.num_classes if self.arch.cond_type == "class" else None
+            images = generate_samples(self.generator, self.g_state, z, _sc, gen_rng,
                                        palette=sample_palettes_jnp)
 
             # Option A: palette-indexed → convert logits to uint8 RGB per sample
@@ -646,7 +671,7 @@ class PixelGANTrainer:
         # Extract real images and conditioning from batch
         if tcfg.dataset_type == "seed":
             real_images = jnp.array(batch["image"])
-            condition = None
+            condition = jnp.array(batch["label"]) if (self.arch.cond_type == "class" and "label" in batch) else None
         elif tcfg.dataset_type == "text":
             real_images = jnp.array(batch["image"])
             condition = jnp.array(batch["tokens"])

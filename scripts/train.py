@@ -186,6 +186,9 @@ def main():
     # Option A: palette-indexed output mode
     cfg.arch.output_mode      = args.output_mode
     cfg.arch.n_palette_colors = args.palette_colors
+    if os.environ.get("PPGAN_COND"):
+        cfg.arch.cond_type = "class"
+        cfg.arch.num_classes = int(os.environ["PPGAN_COND"])
     if os.environ.get("PPGAN_NOISE") == "0":
         cfg.arch.noise_injection = False
     if os.environ.get("PPGAN_DBASE"):

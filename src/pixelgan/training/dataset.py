@@ -337,6 +337,11 @@ class SeedDataset(ParquetDataset):
             self.__class__.COLUMNS = ["seed", "image"]
 
         super().__init__(*args, **kwargs)
+        self._labels = None
+        _col = __import__("os").environ.get("PPGAN_LABEL_COL")
+        if _col:
+            import pandas as _pd
+            self._labels = _pd.read_parquet(_path, columns=[_col])[_col].to_numpy().astype(np.int32)
 
     def __getitem__(self, idx: int) -> dict:
         """
@@ -387,6 +392,8 @@ class SeedDataset(ParquetDataset):
             "image":  np.stack(images),                  # [B, H, W, C]
             "z_seed": np.array(seeds, dtype=np.int64),   # [B]
         }
+        if getattr(self, "_labels", None) is not None:
+            batch["label"] = np.array([self._labels[self._indices[(start_idx + i) % len(self)]] for i in range(batch_size)], np.int32)
         if palettes is not None:
             batch["palette"] = np.stack(palettes)        # [B, N, 3]
         return batch
