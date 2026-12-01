@@ -186,6 +186,10 @@ def main():
     # Option A: palette-indexed output mode
     cfg.arch.output_mode      = args.output_mode
     cfg.arch.n_palette_colors = args.palette_colors
+    if os.environ.get("PPGAN_NOISE") == "0":
+        cfg.arch.noise_injection = False
+    if os.environ.get("PPGAN_DLR"):
+        cfg.training.d_lr = float(os.environ["PPGAN_DLR"])
 
     # Load dataset
     print(f"\nLoading dataset: {args.dataset}")

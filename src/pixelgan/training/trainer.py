@@ -186,7 +186,7 @@ def train_step_d(
     return d_state, metrics
 
 
-@partial(jax.jit, static_argnums=(0, 1, 11))
+@partial(jax.jit, static_argnums=(0, 1, 11), static_argnames=("lambda_ms",))
 def train_step_g(
     generator: PixelArtGenerator,
     discriminator: PixelArtDiscriminator,
@@ -201,6 +201,7 @@ def train_step_g(
     temperature: float,               # Softmax temperature for PaletteLookup
     output_mode: str,                 # "rgb" | "palette_indexed"  (static)
     lambda_entropy: float = 0.0,      # Slot entropy regularisation weight (decays over time)
+    lambda_ms: float = 0.0,           # mode-seeking weight (static)
 ) -> tuple[GANTrainState, dict]:
     """
     Generator training step.
@@ -240,6 +241,14 @@ def train_step_g(
             palette_logits=(fake_output if output_mode == "palette_indexed" else None),
             lambda_entropy=lambda_entropy,
         )
+        # Mode-seeking (MSGAN): penalise z-distance / image-distance between batch halves.
+        if lambda_ms > 0:
+            h = z.shape[0] // 2
+            d_img = jnp.mean(jnp.abs(fake_images[:h] - fake_images[h:2 * h]), axis=(1, 2, 3))
+            d_z = jnp.mean(jnp.abs(z[:h] - z[h:2 * h]), axis=1)
+            ms = lambda_ms * jnp.mean(d_z / (d_img + 1e-5))
+            losses["ms"] = ms
+            losses["total"] = losses["total"] + ms
         return losses["total"], ({**losses, "fake_images": fake_images}, new_vars.get("ema", g_ema_vars))
 
     (loss, (metrics, new_ema_vars)), grads = jax.value_and_grad(g_loss_fn, has_aux=True)(
@@ -667,6 +676,7 @@ class PixelGANTrainer:
             g_rng,
             palette, tau, self._output_mode,
             lambda_entropy=lambda_entropy,
+            lambda_ms=float(os.environ.get("PPGAN_MS", "0")),
         )
 
         # EMA rampup and logs key off cur_kimg; it was never advanced, which pinned ema_beta at 0.
