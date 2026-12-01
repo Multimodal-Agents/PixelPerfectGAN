@@ -188,6 +188,8 @@ def main():
     cfg.arch.n_palette_colors = args.palette_colors
     if os.environ.get("PPGAN_NOISE") == "0":
         cfg.arch.noise_injection = False
+    if os.environ.get("PPGAN_DBASE"):
+        cfg.arch.d_base_channels = int(os.environ["PPGAN_DBASE"])
     if os.environ.get("PPGAN_DLR"):
         cfg.training.d_lr = float(os.environ["PPGAN_DLR"])
 
