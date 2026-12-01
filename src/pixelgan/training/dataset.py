@@ -27,6 +27,7 @@ Example of creating a training dataset:
 from __future__ import annotations
 
 import io
+import os
 import math
 import random
 from pathlib import Path
@@ -119,6 +120,11 @@ def decode_image(
         img = img.resize((target_size, target_size), Image.NEAREST)
 
     arr = np.array(img, dtype=np.uint8)  # [H, W, channels]
+    if channels == 4 and os.environ.get("PPGAN_RGBA_BIN") == "1":
+        # binary alpha; transparent RGB = bg so D can't key on garbage under alpha 0
+        opaque = arr[..., 3] >= 128
+        arr[..., 3] = np.where(opaque, 255, 0)
+        arr[..., :3] = np.where(opaque[..., None], arr[..., :3], np.array(bg_rgb, np.uint8))
 
     if normalize:
         arr = arr.astype(np.float32) / 127.5 - 1.0  # [0,255] -> [-1, 1]

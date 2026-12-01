@@ -141,7 +141,7 @@ def ada_augment(
         cx = jax.random.randint(r6, (B,), 0, W - c + 1)
         yy = jnp.arange(H)[None, :, None]; xx = jnp.arange(W)[None, None, :]
         box = (yy >= cy[:, None, None]) & (yy < cy[:, None, None] + c) & (xx >= cx[:, None, None]) & (xx < cx[:, None, None] + c)
-        bg = 40.0 / 127.5 - 1.0
+        bg = jnp.array([40.0 / 127.5 - 1.0] * 3 + [-1.0] * (images.shape[-1] - 3))  # RGBA: cutout is transparent
         images = jnp.where(box[..., None], bg, images)
 
     return images
