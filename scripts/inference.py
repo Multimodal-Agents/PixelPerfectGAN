@@ -46,7 +46,7 @@ def parse_args():
     parser.add_argument("--checkpoint", required=True,
                         help="Path to checkpoint directory or .pkl file")
     parser.add_argument("--size", type=int, default=32,
-                        choices=[8, 32, 64, 128, 256])
+                        choices=[8, 16, 32, 64, 128, 256])
     parser.add_argument("--channels", type=int, default=4, choices=[3, 4])
     parser.add_argument("--mode", default="seed",
                         choices=["seed", "text", "interpolate", "grid"])
@@ -127,6 +127,19 @@ def load_model(args):
         image_channels=args.channels,
         dataset_type=args.dataset_type,
     )
+    # Palette-indexed checkpoints have a ToPaletteLogits head and must be decoded with argmax.
+    palette = None
+    try:
+        head = ckpt["g_ema_params"]["synthesis"].get("to_palette_logits")
+    except (KeyError, TypeError, AttributeError):
+        head = None
+    if head is not None:
+        cfg.arch.output_mode = "palette_indexed"
+        cfg.arch.n_palette_colors = int(np.asarray(head["kernel"]).shape[-1])
+        if ckpt.get("palette") is None:
+            raise ValueError("palette_indexed checkpoint has no saved palette; re-save it with the current trainer")
+        palette = np.asarray(ckpt["palette"], np.float32)  # [N, 3] in [-1, 1]
+        print(f"  Output mode: palette_indexed ({cfg.arch.n_palette_colors} colours)")
     generator = make_generator(cfg)
 
     # We only need EMA params for inference
@@ -136,7 +149,7 @@ def load_model(args):
     kimg = ckpt.get("cur_kimg", 0)
     print(f"  Detected size: {args.size}×{args.size} | Step: {step:,} | kimg: {kimg:.1f}")
 
-    return generator, ema_params, ema_vars, cfg
+    return generator, ema_params, ema_vars, cfg, palette
 
 
 def save_image_grid(images_np, output_path, scale=4):
@@ -173,7 +186,18 @@ def main():
 
     print(f"JAX: {jax.default_backend()} | Devices: {jax.devices()}")
 
-    generator, ema_params, ema_vars, cfg = load_model(args)
+    generator, ema_params, ema_vars, cfg, palette = load_model(args)
+
+    def _pal(n):
+        return None if palette is None else jnp.tile(jnp.asarray(palette)[None], (n, 1, 1))
+
+    def to_uint8(images):
+        if palette is None:
+            return ((np.array(images) + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
+        from pixelgan.models.palette_head import indices_to_rgb_numpy
+        idx = np.array(jnp.argmax(images, axis=-1)).astype(np.uint8)
+        pal_u8 = np.round((np.clip(palette, -1, 1) + 1) * 127.5).astype(np.uint8)
+        return indices_to_rgb_numpy(idx, pal_u8, bg_rgb=tuple(int(c) for c in pal_u8[0]))
 
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
@@ -199,12 +223,13 @@ def main():
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
             z, None,
+            palette=_pal(z.shape[0]),
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
         )
 
-        images_np = ((np.array(images) + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
+        images_np = to_uint8(images)
         save_image_grid(images_np, output / "generated_seeds.png", args.display_scale)
 
         # Also save individual images
@@ -236,12 +261,13 @@ def main():
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
             z, tokens,
+            palette=_pal(z.shape[0]),
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
         )
 
-        images_np = ((np.array(images) + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
+        images_np = to_uint8(images)
         save_image_grid(images_np, output / "generated_text.png", args.display_scale)
 
         for prompt, img in zip(prompts, images_np):
@@ -280,12 +306,13 @@ def main():
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
             z_interp, None,
+            palette=_pal(z_interp.shape[0]),
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
         )
 
-        images_np = ((np.array(images) + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
+        images_np = to_uint8(images)
         save_image_grid(images_np, output / "interpolation.png", args.display_scale)
 
         # Also save as animated GIF
@@ -318,12 +345,13 @@ def main():
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
             z, None,
+            palette=_pal(z.shape[0]),
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
         )
 
-        images_np = ((np.array(images) + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
+        images_np = to_uint8(images)
         save_image_grid(images_np, output / "grid.png", args.display_scale)
 
     print(f"\nDone! Output saved to: {output}")
