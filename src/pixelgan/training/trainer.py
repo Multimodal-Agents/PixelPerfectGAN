@@ -166,7 +166,15 @@ def train_step_d(
         # Convert palette logits → RGB so D always receives 3-channel images
         if os.environ.get("PPGAN_GUMBEL") == "1":
             fake_output = fake_output + jax.random.gumbel(jax.random.fold_in(noise_rng, 7), fake_output.shape)
-        fake_images = palette_lookup(fake_output, palette, temperature)
+        if os.environ.get("PPGAN_SOFT") == "1":
+            _pr = jax.nn.softmax(fake_output / temperature, axis=-1)
+            fake_images = jnp.einsum("bhwn,bnc->bhwc", _pr, palette) if palette.ndim == 3 else jnp.einsum("bhwn,nc->bhwc", _pr, palette)
+        else:
+            if os.environ.get("PPGAN_SOFT") == "1":
+                _pr = jax.nn.softmax(fake_output / temperature, axis=-1)
+                fake_images = jnp.einsum("bhwn,bnc->bhwc", _pr, palette) if palette.ndim == 3 else jnp.einsum("bhwn,nc->bhwc", _pr, palette)
+            else:
+                fake_images = palette_lookup(fake_output, palette, temperature)
     else:
         fake_images = fake_output
     fake_images = jax.lax.stop_gradient(fake_images)
