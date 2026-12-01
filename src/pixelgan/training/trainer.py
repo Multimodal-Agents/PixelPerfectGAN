@@ -295,6 +295,14 @@ def train_step_g(
             palette_logits=(fake_output if output_mode == "palette_indexed" else None),
             lambda_entropy=lambda_entropy,
         )
+        # Distance from each fake pixel to its nearest palette colour (RGB mode), weight PPGAN_SNAP_PEN.
+        _pen = float(os.environ.get("PPGAN_SNAP_PEN", "0"))
+        if _pen > 0 and output_mode != "palette_indexed" and os.environ.get("PPGAN_PEN_PALETTE"):
+            import json as _json
+            _pal = jnp.asarray(_json.load(open(os.environ["PPGAN_PEN_PALETTE"])), jnp.float32) / 127.5 - 1.0
+            _d = jnp.min(jnp.sum((fake_images[..., :3][..., None, :] - _pal) ** 2, -1), -1)
+            losses["snap_pen"] = _pen * jnp.mean(_d)
+            losses["total"] = losses["total"] + losses["snap_pen"]
         # Mode-seeking (MSGAN): penalise z-distance / image-distance between batch halves.
         if lambda_ms > 0:
             h = z.shape[0] // 2
