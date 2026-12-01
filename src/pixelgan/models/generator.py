@@ -449,9 +449,14 @@ class PixelArtGenerator(nn.Module):
         # Encode conditioning
         if self.cond_type == "class" and condition is not None:
             # Class label → embedding
-            c_embed = nn.Embed(
-                self.num_classes, self.w_dim, name="class_embed"
-            )(condition.astype(jnp.int32))  # [B, w_dim]
+            _c = condition.astype(jnp.int32)
+            if _c.ndim == 2:  # [B,2]: primary label + second label (PPGAN_COND2 classes), embeddings summed
+                c_embed = nn.Embed(self.num_classes, self.w_dim, name="class_embed")(_c[:, 0]) + nn.Embed(
+                    int(os.environ.get("PPGAN_COND2", "1")), self.w_dim, name="class_embed2")(_c[:, 1])
+            else:
+                c_embed = nn.Embed(
+                    self.num_classes, self.w_dim, name="class_embed"
+                )(_c)  # [B, w_dim]
 
         elif self.cond_type == "text" and condition is not None:
             # Text tokens → embedding

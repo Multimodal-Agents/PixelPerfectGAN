@@ -342,6 +342,10 @@ class SeedDataset(ParquetDataset):
         if _col:
             import pandas as _pd
             self._labels = _pd.read_parquet(_path, columns=[_col])[_col].to_numpy().astype(np.int32)
+            _col2 = __import__("os").environ.get("PPGAN_LABEL_COL2")
+            if _col2:
+                _l2 = _pd.read_parquet(_path, columns=[_col2])[_col2].to_numpy().astype(np.int32)
+                self._labels = np.stack([self._labels, _l2], 1)
 
     def __getitem__(self, idx: int) -> dict:
         """

@@ -83,6 +83,9 @@ def _dc(generator, condition):
     """One-hot class labels for the projection discriminator (None when unconditional)."""
     if condition is None or getattr(generator, "cond_type", "none") != "class":
         return None
+    if condition.ndim == 2:
+        return jnp.concatenate([jax.nn.one_hot(condition[:, 0], generator.num_classes),
+                                jax.nn.one_hot(condition[:, 1], int(os.environ.get("PPGAN_COND2", "1")))], -1)
     return jax.nn.one_hot(condition, generator.num_classes)
 
 
@@ -455,7 +458,7 @@ class PixelGANTrainer:
 
         # Initialize generator (pass rng so noise_scale params are created)
         _cond = self.arch.cond_type == "class"
-        dummy_c = jnp.zeros((B,), jnp.int32) if _cond else None
+        dummy_c = (jnp.zeros((B, 2) if os.environ.get("PPGAN_COND2") else (B,), jnp.int32)) if _cond else None
         g_vars = self.generator.init(
             {"params": g_rng},
             dummy_z,
@@ -468,7 +471,7 @@ class PixelGANTrainer:
         d_vars = self.discriminator.init(
             {"params": d_rng},
             dummy_img,
-            jax.nn.one_hot(dummy_c, self.arch.num_classes) if _cond else None,
+            _dc(self.generator, dummy_c) if _cond else None,
         )
 
         # Build optimizers
@@ -548,7 +551,10 @@ class PixelGANTrainer:
                 sample_palettes_np  = np_.tile(self._last_palette, (reps, 1, 1))[:n_samples]
                 sample_palettes_jnp = jnp.array(sample_palettes_np)
 
-            _sc = (jnp.arange(n_samples, dtype=jnp.int32) * 7) % self.arch.num_classes if self.arch.cond_type == "class" else None
+            _sc = None
+            if self.arch.cond_type == "class" and getattr(self, "_last_cond", None) is not None:
+                _lc = np.asarray(self._last_cond)
+                _sc = jnp.asarray(np.resize(_lc, (n_samples,) + _lc.shape[1:]))
             images = generate_samples(self.generator, self.g_state, z, _sc, gen_rng,
                                        palette=sample_palettes_jnp)
 
@@ -680,6 +686,8 @@ class PixelGANTrainer:
         if tcfg.dataset_type == "seed":
             real_images = jnp.array(batch["image"])
             condition = jnp.array(batch["label"]) if (self.arch.cond_type == "class" and "label" in batch) else None
+            if condition is not None:
+                self._last_cond = np.asarray(batch["label"])
         elif tcfg.dataset_type == "text":
             real_images = jnp.array(batch["image"])
             condition = jnp.array(batch["tokens"])
