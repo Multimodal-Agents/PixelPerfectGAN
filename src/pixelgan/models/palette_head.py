@@ -13,7 +13,7 @@ Why this is powerful for pixel art:
   - Output is always a valid palette-indexed sprite — no post-processing quantisation
 
 Architecture:
-                         ┌─ train ─▶  softmax(logits) @ palette  ──▶ RGB [-1,1]
+                         ┌─ train ─▶  onehot(argmax) @ palette, ST softmax grad ─▶ RGB [-1,1]
   synthesis feats ──▶ ToPaletteLogits
     [B,H,W,C]             [B,H,W,N]
                          └─ infer ─▶  argmax(logits) ──▶ uint8 index map
@@ -112,8 +112,8 @@ class PaletteLookup(nn.Module):
     """
     Differentiable palette lookup: logits → RGB.
 
-    Uses a softmax-weighted sum over palette colours:
-        rgb = softmax(logits / temperature) @ palette   # [B, H, W, 3]
+    Forward: one-hot argmax @ palette (exact palette colours). Backward: softmax gradient:
+        rgb = straight_through(logits, temperature) @ palette   # [B, H, W, 3]
 
     This is fully differentiable and allows gradients to flow back into
     the generator's logit predictions.
@@ -135,7 +135,7 @@ class PaletteLookup(nn.Module):
         temperature: Optional[float] = None,
     ) -> jnp.ndarray:           # [B, H, W, 3]
         """
-        Convert palette logits to RGB via soft colour mixing.
+        Convert palette logits to RGB (hard forward, soft gradient).
 
         Args:
             logits:      Per-pixel palette logits from ToPaletteLogits.
@@ -146,14 +146,7 @@ class PaletteLookup(nn.Module):
             float32 [B, H, W, 3] RGB in [-1, 1].
         """
         tau = temperature if temperature is not None else self.temperature
-        probs = jax.nn.softmax(logits / tau, axis=-1)  # [B, H, W, N]
-        if palette.ndim == 2:
-            # Single palette broadcast across all batch samples
-            rgb = jnp.einsum("bhwn,nc->bhwc", probs, palette)
-        else:
-            # Per-sample palettes: [B, N, 3]
-            rgb = jnp.einsum("bhwn,bnc->bhwc", probs, palette)
-        return rgb
+        return palette_lookup(logits, palette, tau)
 
 
 # ---------------------------------------------------------------------------
@@ -166,17 +159,28 @@ def palette_lookup(
     temperature: float = 1.0,
 ) -> jnp.ndarray:                      # [B, H, W, 3]
     """
-    Differentiable palette lookup: logits → RGB via softmax-weighted sum.
+    Palette lookup: hard argmax colours forward, straight-through softmax gradient.
 
     Drop-in replacement for ``PaletteLookup()(logits, palette, temperature)``
     that works outside of Flax modules (e.g. inside jit-compiled functions).
     """
-    probs = jax.nn.softmax(logits / temperature, axis=-1)  # [B, H, W, N]
+    probs = hard_straight_through(logits, temperature)    # [B, H, W, N]
     if palette.ndim == 2:
         rgb = jnp.einsum("bhwn,nc->bhwc", probs, palette)
     else:
         rgb = jnp.einsum("bhwn,bnc->bhwc", probs, palette)
     return rgb
+
+
+def hard_straight_through(logits: jnp.ndarray, temperature: float = 1.0) -> jnp.ndarray:
+    """One-hot argmax in the forward pass, softmax(logits/tau) gradient in the backward pass.
+
+    D only ever sees exact palette colours (same as argmax at inference), so it can't
+    separate fakes by their soft colour blends.
+    """
+    soft = jax.nn.softmax(logits / temperature, axis=-1)
+    hard = jax.nn.one_hot(jnp.argmax(logits, axis=-1), logits.shape[-1], dtype=soft.dtype)
+    return soft + jax.lax.stop_gradient(hard - soft)
 
 
 # ---------------------------------------------------------------------------
