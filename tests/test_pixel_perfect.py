@@ -66,3 +66,32 @@ def test_ada_keeps_pixels_on_palette():
     out = ada_augment(imgs, 1.0, jax.random.PRNGKey(3))
     d = jnp.min(jnp.sum((out[..., None, :] - pal) ** 2, -1), -1)
     assert float(d.max()) < 1e-10
+
+
+def test_padded_palette_slots_are_background():
+    from pixelgan.data.indexed_format import decode_indexed_row
+    idx = np.zeros((8, 8), np.uint8); idx[2:6, 2:6] = 1
+    pal = np.array([[0, 0, 0], [200, 50, 50]], np.uint8)
+    row = {"index_map": idx.tobytes(), "palette": pal.tobytes(), "n_colors": 1}
+    image, palette = decode_indexed_row(row, target_size=8, n_palette_slots=5)
+    assert np.allclose(palette[2:], image[0, 0], atol=1e-6)
+
+
+def test_rgba_to_indexed_keeps_transparency_and_black_outline_apart():
+    from PIL import Image
+    from pixelgan.data.indexed_format import rgba_to_indexed
+    a = np.zeros((6, 6, 4), np.uint8)            # transparent, stored as (0,0,0,0)
+    a[1:5, 1:5] = (0, 0, 0, 255)                 # black outline
+    a[2:4, 2:4] = (200, 40, 40, 255)             # fill
+    s = rgba_to_indexed(Image.fromarray(a, "RGBA"), max_colors=4)
+    assert (s.index_map[a[..., 3] == 0] == 0).all()
+    assert (s.index_map[a[..., 3] > 0] > 0).all()
+
+
+def test_rgba_to_indexed_quantized_sprite_has_no_holes():
+    from PIL import Image
+    from pixelgan.data.indexed_format import rgba_to_indexed
+    a = np.zeros((4, 4, 4), np.uint8); a[..., 3] = 255
+    a[..., 0] = np.arange(16).reshape(4, 4) * 16; a[..., 1] = 50; a[0, 0, 3] = 0
+    s = rgba_to_indexed(Image.fromarray(a, "RGBA"), max_colors=4)
+    assert (s.index_map > 0).sum() == 15

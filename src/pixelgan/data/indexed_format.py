@@ -135,26 +135,13 @@ def rgba_to_indexed(
         unique_rows.astype(np.uint8),                 # slots 1..N
     ])  # [N+1, 3]
 
-    # Build index map
-    idx_map = np.zeros((H, W), dtype=np.uint8)
-
-    # Map each visible pixel to its palette index
-    # Vectorised: build a lookup table via sorted palette rows
-    # For small palettes (≤16) a simple broadcasted comparison is fastest
-    rgb_flat      = rgb.reshape(-1, 3)         # [H*W, 3]
-    palette_vis   = palette[1:]                # [N, 3]  colour slots only
-
-    # Broadcast: [H*W, 1, 3] vs [1, N, 3] → [H*W, N] bool
-    matches = np.all(
-        rgb_flat[:, None, :] == palette_vis[None, :, :], axis=2
-    )  # [H*W, N]
-
-    # For pixels with a match, take first matching column + 1 (for slot offset)
-    # Transparent pixels will not match and stay at 0
-    has_match = matches.any(axis=1)
-    idx_flat  = np.zeros(H * W, dtype=np.uint8)
-    idx_flat[has_match] = matches[has_match].argmax(axis=1).astype(np.uint8) + 1
-
+    # Map each visible pixel (by its quantized colour) to its palette slot. Transparent
+    # pixels stay 0 regardless of RGB: ZzSprite stores them as (0,0,0,0), which would
+    # otherwise match a black outline slot.
+    palette_vis = palette[1:]                                   # [N, 3]
+    matches = np.all(quantized[:, None, :] == palette_vis[None, :, :], axis=2)  # [N_vis, N]
+    idx_flat = np.zeros(H * W, dtype=np.uint8)
+    idx_flat[visible_mask.reshape(-1)] = matches.argmax(axis=1).astype(np.uint8) + 1
     idx_map = idx_flat.reshape(H, W)
 
     return IndexedSprite(
@@ -600,5 +587,12 @@ def decode_indexed_row(
 
     # Build fixed-width normalised palette
     _, palette_float = indexed_to_palette_array(sprite, n_colors=n_palette_slots - 1)
+    # Slot 0 must look up to the same colour the real sprite's transparent pixels were
+    # rendered with, or every generated background is trivially fake to D.
+    # Unused padding slots would otherwise be (128,128,128), a colour no real sprite has;
+    # pad with the background instead so picking one is harmless.
+    bg = np.asarray(bg_rgb, np.float32) / 127.5 - 1.0
+    palette_float[0] = bg
+    palette_float[min(sprite.palette.shape[0], n_palette_slots):] = bg
 
     return image, palette_float
