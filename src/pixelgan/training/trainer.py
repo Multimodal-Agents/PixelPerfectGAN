@@ -147,6 +147,8 @@ def train_step_d(
     )
     if output_mode == "palette_indexed":
         # Convert palette logits → RGB so D always receives 3-channel images
+        if os.environ.get("PPGAN_GUMBEL") == "1":
+            fake_output = fake_output + jax.random.gumbel(jax.random.fold_in(noise_rng, 7), fake_output.shape)
         fake_images = palette_lookup(fake_output, palette, temperature)
     else:
         fake_images = fake_output
@@ -225,6 +227,8 @@ def train_step_g(
         )
         if output_mode == "palette_indexed":
             # palette_lookup is fully differentiable — gradients flow into G
+            if os.environ.get("PPGAN_GUMBEL") == "1":
+                fake_output = fake_output + jax.random.gumbel(jax.random.fold_in(noise_rng, 7), fake_output.shape)
             fake_images = palette_lookup(fake_output, palette, temperature)
         else:
             fake_images = fake_output
@@ -631,6 +635,8 @@ class PixelGANTrainer:
 
         # ── Option A: palette & temperature ──────────────────────────────
         tau = get_palette_temperature(step, self._total_steps or 100_000)
+        if os.environ.get("PPGAN_TAU"):
+            tau = float(os.environ["PPGAN_TAU"])
         self._palette_temperature = tau
         if "palette" in batch:
             palette = jnp.array(batch["palette"])       # [B, N, 3] float32 [-1,1]
