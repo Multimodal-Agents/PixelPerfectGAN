@@ -483,7 +483,7 @@ class PixelGANTrainer:
                 images_np_list = []
                 for i in range(n_samples):
                     pal_f  = sample_palettes_np[i]                                      # [N,3] float32
-                    pal_u8 = ((np_.clip(pal_f, -1, 1) + 1) * 127.5).astype(np_.uint8)
+                    pal_u8 = np_.round((np_.clip(pal_f, -1, 1) + 1) * 127.5).astype(np_.uint8)
                     images_np_list.append(indices_to_rgb_numpy(indices[i], pal_u8))     # [H,W,3]
                 images_np = np_.stack(images_np_list)                                   # [n,H,W,3]
             else:
