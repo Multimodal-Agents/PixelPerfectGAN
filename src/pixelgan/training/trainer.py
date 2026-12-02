@@ -765,8 +765,6 @@ class PixelGANTrainer:
             inst_sigma=inst_sigma,
         )
 
-        # EMA rampup and logs key off cur_kimg; it was never advanced, which pinned ema_beta at 0.
-        self.cur_kimg += B / 1000.0
 
         # Update ADA every ada_interval steps
         if step % tcfg.ada_interval == 0:
