@@ -87,7 +87,8 @@ def _dc(generator, condition):
     if condition.ndim == 2:
         return jnp.concatenate([jax.nn.one_hot(condition[:, 0], generator.num_classes),
                                 jax.nn.one_hot(condition[:, 1], int(os.environ.get("PPGAN_COND2", "1")))], -1)
-    return jax.nn.one_hot(condition, generator.num_classes)
+    # PPGAN_DPROJ scales the projection term (one-hot is linear in it), e.g. 0.5 halves D's label pull.
+    return jax.nn.one_hot(condition, generator.num_classes) * float(os.environ.get("PPGAN_DPROJ", "1"))
 
 
 def ada_augment(

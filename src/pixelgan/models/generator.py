@@ -468,6 +468,7 @@ class PixelArtGenerator(nn.Module):
                 name="image_encoder",
             )(condition, train)  # [B, z_dim]
 
+        _cap = float(os.environ.get("PPGAN_CLASS_CAP", "0"))
         # Map Z (+ conditioning) to W space
         ws = MappingNetwork(
             z_dim=self.z_dim,
@@ -476,7 +477,11 @@ class PixelArtGenerator(nn.Module):
             num_layers=self.w_num_layers,
             num_ws=self.num_ws,
             name="mapping",
-        )(z, c_embed, truncation_psi, train)  # [B, num_ws, w_dim]
+        )(z, None if _cap else c_embed, truncation_psi, train)  # [B, num_ws, w_dim]
+        if _cap and c_embed is not None:
+            # Class as a fixed-size offset in W: its share can't grow past PPGAN_CLASS_CAP (per-dim RMS).
+            cn = c_embed * jax.lax.rsqrt(jnp.mean(c_embed ** 2, -1, keepdims = True) + 1e-8)
+            ws = ws + _cap * cn[:, None, :]
 
         # Option C: Palette conditioning — encode palette and add to all W layers
         # Always create these params when output_mode=="palette_indexed" so they
