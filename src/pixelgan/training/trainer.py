@@ -424,7 +424,7 @@ class PixelGANTrainer:
         # Training counters
         self.cur_kimg = 0
         self.cur_tick = 0
-        self.ada_p = 0.0  # ADA augmentation probability
+        self.ada_p = float(os.environ.get("PPGAN_ADA_FIXED_P", 0.0))  # ADA augmentation probability; fixed p applies from step 1
 
         # Option A: palette-indexed output state
         self._output_mode: str = self.arch.output_mode      # "rgb" | "palette_indexed"
