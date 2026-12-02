@@ -156,6 +156,12 @@ def main():
 
     # Import JAX/Flax (triggers CUDA init — env vars must be set before this)
     import jax
+    # Persistent compile cache: a restarted run (same code, shapes, flags) skips the multi-minute JIT.
+    # PPGAN_JAX_CACHE=0 disables; point it at Drive to survive a lost Colab VM.
+    _cache = os.environ.get("PPGAN_JAX_CACHE", os.path.expanduser("~/.cache/ppgan-jax"))
+    if _cache != "0":
+        jax.config.update("jax_compilation_cache_dir", _cache)
+        jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
     print(f"\nJAX backend: {jax.default_backend()}")
     print(f"JAX devices: {jax.devices()}")
     print(f"GPU mem cap:   {mem_frac*100:.0f}% of VRAM  (use --gpu-mem-fraction to adjust)")
