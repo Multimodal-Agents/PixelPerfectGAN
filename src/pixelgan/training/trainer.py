@@ -312,6 +312,17 @@ def train_step_g(
             _d = jnp.min(jnp.sum((fake_images[..., :3][..., None, :] - _pal) ** 2, -1), -1)
             losses["snap_pen"] = _pen * jnp.mean(_d)
             losses["total"] = losses["total"] + losses["snap_pen"]
+        # Flatness: total variation between neighbouring sprite pixels (mask = not near the bg colour), weight PPGAN_TV.
+        _tv = float(os.environ.get("PPGAN_TV", "0"))
+        if _tv > 0:
+            _rgb = fake_images[..., :3]
+            _m = jax.lax.stop_gradient((jnp.sqrt(jnp.sum((_rgb - (40.0 / 127.5 - 1.0)) ** 2, -1)) > 30.0 / 127.5).astype(jnp.float32))
+            _mx = _m[:, :, 1:] * _m[:, :, :-1]
+            _my = _m[:, 1:] * _m[:, :-1]
+            _dx = jnp.sum(jnp.abs(_rgb[:, :, 1:] - _rgb[:, :, :-1]), -1) * _mx
+            _dy = jnp.sum(jnp.abs(_rgb[:, 1:] - _rgb[:, :-1]), -1) * _my
+            losses["tv"] = _tv * (jnp.sum(_dx) + jnp.sum(_dy)) / (jnp.sum(_mx) + jnp.sum(_my) + 1.0)
+            losses["total"] = losses["total"] + losses["tv"]
         # Mode-seeking (MSGAN): penalise z-distance / image-distance between batch halves.
         if lambda_ms > 0:
             h = z.shape[0] // 2
@@ -527,7 +538,10 @@ class PixelGANTrainer:
         If D is too good (sign > target), increase augmentation.
         If D is struggling (sign < target), decrease augmentation.
         """
-        target = self.tcfg.ada_target
+        if os.environ.get("PPGAN_ADA_FIXED_P"):
+            self.ada_p = float(os.environ["PPGAN_ADA_FIXED_P"])
+            return
+        target = float(os.environ.get("PPGAN_ADA_TARGET", self.tcfg.ada_target))
         ada_kimg = self.tcfg.ada_kimg
         ada_interval = self.tcfg.ada_interval
 
