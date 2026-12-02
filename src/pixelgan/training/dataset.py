@@ -362,7 +362,10 @@ class SeedDataset(ParquetDataset):
           Only in indexed mode:
             ``palette`` [n_palette_slots, 3] float32 in [-1, 1]
         """
-        row_idx = self._indices[idx]
+        return self.decode_row(self._indices[idx])
+
+    def decode_row(self, row_idx: int) -> dict:
+        """Decode one parquet row by its row number (ignores the shuffle order)."""
         row = self._df.iloc[row_idx]
 
         if self._is_indexed:

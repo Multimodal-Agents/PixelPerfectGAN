@@ -24,6 +24,7 @@ Performance design:
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from functools import partial
@@ -420,6 +421,7 @@ class PixelGANTrainer:
         self._palette_temperature: float = 1.0
         self._last_palette: Optional[np.ndarray] = None     # [B, N, 3] from last batch
         self._total_steps: Optional[int] = None             # set in fit() for temp annealing
+        self._fused_trace: list = []                        # per-step metrics in fast mode
 
         # Initialize training states
         self._init_states()
@@ -783,6 +785,133 @@ class PixelGANTrainer:
         }
 
     # ------------------------------------------------------------------
+    # Fast path: one jitted D+G step, data resident on device, no host sync between logs
+    # ------------------------------------------------------------------
+
+    def _host_schedule(self, step: int) -> dict:
+        """Per-step scalars exactly as train_on_batch computes them (host floats)."""
+        tau = get_palette_temperature(step, self._total_steps or 100_000)
+        inst_sigma = float(os.environ.get("PPGAN_INST_NOISE", "0")) * max(0.0, 1.0 - step / max(1, self._total_steps or 100_000))
+        if os.environ.get("PPGAN_TAU"):
+            tau = float(os.environ["PPGAN_TAU"])
+        _entropy_warmup = min(15_000, max(1, (self._total_steps or 100_000) // 2))
+        lambda_entropy = (0.05 * max(0.0, 1.0 - step / _entropy_warmup)
+                          if self._output_mode == "palette_indexed" else 0.0)
+        if self._output_mode == "palette_indexed" and os.environ.get("PPGAN_ENT_FLOOR"):
+            lambda_entropy = max(lambda_entropy, float(os.environ["PPGAN_ENT_FLOOR"]))
+        return {"tau": tau, "inst": inst_sigma, "ema_beta": self._compute_ema_beta(), "lam_ent": lambda_entropy}
+
+    def _build_step_fn(self, data: dict):
+        """One jitted D-then-G step, same updates as train_on_batch. R1 and the ADA update are
+        static (4 compiled variants), not lax.cond: XLA:CPU runs convs inside control flow ~80x slower."""
+        tcfg = self.tcfg
+        B, zdim = tcfg.batch_size, self.arch.z_dim
+        gen, disc, mode = self.generator, self.discriminator, self._output_mode
+        r1_gamma_scaled = tcfg.r1_gamma * tcfg.r1_interval
+        lambda_ms = float(os.environ.get("PPGAN_MS", "0"))
+        ada_delta = (B * tcfg.ada_interval) / (tcfg.ada_kimg * 1000)
+        ada_target = tcfg.ada_target
+        n_pal = self._n_palette_colors
+
+        def step_fn(apply_r1, do_ada, g_state, d_state, rng, ada_p, idx, tau, inst, ema_beta, lam_ent):
+            rng, z_rng, d_rng, g_rng = jax.random.split(rng, 4)
+            z = jax.random.normal(z_rng, (B, zdim))
+            real = data["image"][idx]
+            cond = data["label"][idx] if "label" in data else None
+            pal = data["palette"][idx] if "palette" in data else jnp.zeros((B, n_pal, 3))
+            d_state, dm = train_step_d(gen, disc, g_state, d_state, real, z, cond, ada_p, r1_gamma_scaled,
+                                       apply_r1, d_rng, pal, tau, mode, inst)
+            rng, z_rng2 = jax.random.split(rng)
+            z2 = jax.random.normal(z_rng2, (B, zdim))
+            g_state, gm = train_step_g(gen, disc, g_state, d_state, z2, cond, ada_p, ema_beta, g_rng,
+                                       pal, tau, mode, lambda_entropy=lam_ent, lambda_ms=lambda_ms, inst_sigma=inst)
+            if do_ada:
+                ada_p = jnp.clip(ada_p + jnp.sign(dm["real_sign"] - ada_target) * ada_delta, 0.0, 1.0)
+            out = {"g_loss": gm["total"], "d_loss": dm["total"], "d_real": dm["real"],
+                   "d_fake": dm["fake"], "r1": dm["r1"], "ada_p": ada_p}
+            return g_state, d_state, rng, ada_p, out
+
+        # _fast_outer_jit=False runs the same two compiled steps as stock (used to prove equivalence)
+        return jax.jit(step_fn, static_argnums=(0, 1)) if getattr(self, "_fast_outer_jit", True) else step_fn
+
+    def _row_order(self, dataset):
+        """Row ids per step in exactly the order infinite_loader(dataset, B) would yield them."""
+        B, n, epoch = self.tcfg.batch_size, len(dataset), 0
+        while True:
+            dataset.shuffle(42 + epoch)
+            for batch_idx in range(math.ceil(n / B)):
+                start = batch_idx * B
+                yield np.array([dataset._indices[(start + i) % n] for i in range(B)], np.int32)
+            epoch += 1
+
+    def _fit_fast(self, dataset, steps, log_every, sample_every, checkpoint_every):
+        """Same updates as fit(); per-step metrics stay on device until a log step. Plain-text log."""
+        B, tcfg = self.tcfg.batch_size, self.tcfg
+        rows = sorted(set(int(r) for r in dataset._indices))
+        decoded = {r: dataset.decode_row(r) for r in rows}
+        n_rows = max(rows) + 1
+        first = decoded[rows[0]]
+        img = np.zeros((n_rows,) + first["image"].shape, np.float32)
+        for r, d in decoded.items():
+            img[r] = d["image"]
+        data = {"image": jnp.asarray(img)}
+        pal = None
+        if "palette" in first:
+            pal = np.zeros((n_rows,) + first["palette"].shape, np.float32)
+            for r, d in decoded.items():
+                pal[r] = d["palette"]
+            data["palette"] = jnp.asarray(pal)
+        labels = getattr(dataset, "_labels", None)
+        use_cond = self.arch.cond_type == "class" and labels is not None
+        if use_cond:
+            data["label"] = jnp.asarray(labels)
+        step_fn = self._build_step_fn(data)
+        order = self._row_order(dataset)
+        ada_p = jnp.float32(self.ada_p)
+        pending = []
+        t_start = time.time()
+        print(f"\nTraining PixelGAN for {steps:,} steps (fast path, {len(rows)} sprites on device)", flush=True)
+        for step in range(1, steps + 1):
+            idx = next(order)
+            sc = self._host_schedule(step)
+            self.g_state, self.d_state, self.rng, ada_p, m = step_fn(
+                step % tcfg.r1_interval == 0, step % tcfg.ada_interval == 0,
+                self.g_state, self.d_state, self.rng, ada_p, idx,
+                sc["tau"], sc["inst"], sc["ema_beta"], sc["lam_ent"])
+            self.cur_kimg += B / 1000.0      # train_on_batch
+            self.cur_kimg += B / 1000.0      # fit
+            pending.append(m)
+            self._palette_temperature = sc["tau"]
+            if step % log_every == 0 or step == steps:
+                trace = jax.device_get(pending)
+                pending = []
+                self._fused_trace.extend(trace)
+                last = trace[-1]
+                self.ada_p = float(last["ada_p"])
+                elapsed = time.time() - t_start
+                print(f"Step {step:6d} | kimg {self.cur_kimg:6.1f} | G {last['g_loss']:.3f} | "
+                      f"D {last['d_loss']:.3f} | R1 {max(t['r1'] for t in trace):.3f} | ADA {self.ada_p:.3f} | "
+                      f"{step / elapsed:.2f} steps/s", flush=True)
+            if step % sample_every == 0 or step % checkpoint_every == 0:
+                self.ada_p = float(ada_p)
+                if pal is not None:
+                    self._last_palette = pal[idx]
+                if use_cond:
+                    self._last_cond = np.asarray(labels)[idx]
+                if step % sample_every == 0:
+                    self._save_samples(step)
+                if step % checkpoint_every == 0:
+                    self._save_checkpoint(step)
+        self.ada_p = float(ada_p)
+        if pal is not None:
+            self._last_palette = pal[idx]
+        if use_cond:
+            self._last_cond = np.asarray(labels)[idx]
+        print(f"\nTraining complete! {self.cur_kimg:.1f} kimg processed", flush=True)
+        self._save_checkpoint(steps)
+        self._save_samples(steps)
+
+    # ------------------------------------------------------------------
     # Rich terminal UI helpers
     # ------------------------------------------------------------------
 
@@ -825,6 +954,8 @@ class PixelGANTrainer:
             steps = (self.tcfg.total_kimg * 1000) // self.tcfg.batch_size
 
         self._total_steps = steps  # used by train_on_batch for temperature annealing
+        if os.environ.get("PPGAN_FAST") == "1" and self.tcfg.dataset_type == "seed" and hasattr(dataset, "decode_row"):
+            return self._fit_fast(dataset, steps, log_every, sample_every, checkpoint_every)
         loader = infinite_loader(dataset, self.tcfg.batch_size)
         t_start = time.time()
 
