@@ -69,33 +69,25 @@ def modulated_conv2d(
     Scales the convolution kernel per input channel by the style vector,
     then demodulates to maintain unit variance.
 
-    Uses vmap for clean batching in JAX.
+    Implemented as one shared-kernel conv on style-scaled inputs (identical math).
     """
     kH, kW, C_in, C_out = kernel.shape
     pad = kH // 2
 
-    def conv_single(x_i, s_i):
-        # x_i: [H, W, C_in], s_i: [C_in]
-        # Modulate: scale each input channel by style
-        kern = kernel * s_i[None, None, :, None]  # [kH, kW, C_in, C_out]
-
-        if demodulate:
-            # Demodulate: normalize each output channel to unit variance
-            denom = jnp.sqrt(
-                jnp.sum(kern ** 2, axis=(0, 1, 2), keepdims=True) + 1e-8
-            )  # [1, 1, 1, C_out]
-            kern = kern / denom
-
-        # Apply convolution (JAX conv expects [N, H, W, C] format)
-        return jax.lax.conv_general_dilated(
-            x_i[None],   # [1, H, W, C_in]
-            kern,         # [kH, kW, C_in, C_out]
-            window_strides=(1, 1),
-            padding=((pad, pad), (pad, pad)),
-            dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
-        )[0]  # [H, W, C_out]
-
-    return jax.vmap(conv_single)(x, style)  # [B, H, W, C_out]
+    # Same math as modulating the kernel per sample, reordered so one shared-kernel conv runs
+    # for the whole batch: conv(x * s, W) == conv(x, W * s), and the demod factor is per (b, out).
+    # The per-sample-kernel vmap version was 45-190x slower in fwd+bwd.
+    y = jax.lax.conv_general_dilated(
+        x * style[:, None, None, :],
+        kernel,
+        window_strides=(1, 1),
+        padding=((pad, pad), (pad, pad)),
+        dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
+    )
+    if demodulate:
+        demod = jax.lax.rsqrt(jnp.einsum("hwio,bi->bo", kernel ** 2, style ** 2) + 1e-8)
+        y = y * demod[:, None, None, :]
+    return y  # [B, H, W, C_out]
 
 
 # ---------------------------------------------------------------------------
