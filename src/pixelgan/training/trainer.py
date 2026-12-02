@@ -878,8 +878,7 @@ class PixelGANTrainer:
                 step % tcfg.r1_interval == 0, step % tcfg.ada_interval == 0,
                 self.g_state, self.d_state, self.rng, ada_p, idx,
                 sc["tau"], sc["inst"], sc["ema_beta"], sc["lam_ent"])
-            self.cur_kimg += B / 1000.0      # train_on_batch
-            self.cur_kimg += B / 1000.0      # fit
+            self.cur_kimg += B / 1000.0      # as fit() does after each train_on_batch
             pending.append(m)
             self._palette_temperature = sc["tau"]
             if step % log_every == 0 or step == steps:
