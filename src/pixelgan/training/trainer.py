@@ -824,7 +824,10 @@ class PixelGANTrainer:
         r1_gamma_scaled = tcfg.r1_gamma * tcfg.r1_interval
         lambda_ms = float(os.environ.get("PPGAN_MS", "0"))
         ada_delta = (B * tcfg.ada_interval) / (tcfg.ada_kimg * 1000)
-        ada_target = tcfg.ada_target
+        ada_target = float(os.environ.get("PPGAN_ADA_TARGET", tcfg.ada_target))
+        if os.environ.get("PPGAN_ADA_FIXED_P"):
+            ada_delta = 0.0
+            self.ada_p = float(os.environ["PPGAN_ADA_FIXED_P"])
         n_pal = self._n_palette_colors
 
         def step_fn(apply_r1, do_ada, g_state, d_state, rng, ada_p, idx, tau, inst, ema_beta, lam_ent):
