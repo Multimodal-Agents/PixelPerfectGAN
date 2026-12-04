@@ -1,10 +1,11 @@
 """Prep v2: turn any sprite collection into an aligned, on-style, curated 32x32 training parquet.
 
-  python prep.py IN OUT [--k 32] [--embed auto|dino|pixel]
+  python prep.py IN OUT [--k 32] [--embed auto|dino|pixel] [--clip [FRAC]]
 
 IN is a folder of raw renders (flat light background, e.g. 512px FLUX) or an existing 32x32 parquet with an
 `image` PNG column. OUT is the parquet to write. Existing columns are kept (image replaced, n_colors updated) and
-palette / palette_mask / scalars / cluster are added. Rejects go to OUT.rejects.jsonl, counts to OUT.summary.json.
+palette / palette_mask / scalars / cluster are added. --clip drops sprites that don't match their prompt (CLIP, per
+biome/label group; needs torch and a `prompt` column, skipped without one). Rejects go to OUT.rejects.jsonl, counts to OUT.summary.json.
 """
 from __future__ import annotations
 
@@ -366,13 +367,89 @@ def load_items(src: str):
         yield row, *raw_to_labels(np.asarray(Image.open(p).convert("RGB"))), False
 
 
+NEGATIVES = ("an empty pot", "an animal face")
+
+
+def _clip_img(img):
+    a = img[..., 3:4] / 255.0
+    rgb = (img[..., :3] * a + 255 * (1 - a)).astype(np.uint8)   # renders were on white
+    return Image.fromarray(rgb).resize((224, 224), Image.NEAREST)
+
+
+def clip_scores(imgs, prompts, subjects):
+    """CLIP (ViT-B/32) cosine of each sprite with its prompt, and P(subject) in a zero-shot vs NEGATIVES.
+    subjects may hold None (no subject column): that sprite's P(subject) is NaN."""
+    import torch
+    from transformers import CLIPModel, CLIPProcessor
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    name = "openai/clip-vit-base-patch32"
+    model, proc = CLIPModel.from_pretrained(name).to(dev).eval(), CLIPProcessor.from_pretrained(name)
+
+    def text(t):
+        with torch.no_grad():
+            x = proc(text=list(t), return_tensors="pt", padding=True, truncation=True).to(dev)
+            e = model.get_text_features(**x)
+        return torch.nn.functional.normalize(e.float(), dim=-1)
+
+    sims, psub = [], []
+    neg = text([f"pixel art of {n}" for n in NEGATIVES])
+    for i in range(0, len(imgs), 64):
+        with torch.no_grad():
+            x = proc(images=[_clip_img(im) for im in imgs[i:i + 64]], return_tensors="pt").to(dev)
+            ie = torch.nn.functional.normalize(model.get_image_features(**x).float(), dim=-1)
+        te = text(prompts[i:i + 64])                     # long prompts truncate at 77 tokens; the subject leads
+        sims += (ie * te).sum(-1).cpu().tolist()
+        for j, s in enumerate(subjects[i:i + 64]):
+            if s is None:
+                psub.append(float("nan"))
+                continue
+            t = torch.cat([text([f"pixel art of a {s}"]), neg])
+            p = (100 * ie[j:j + 1] @ t.T).softmax(-1)[0, 0]
+            psub.append(float(p))
+    return np.array(sims), np.array(psub)
+
+
+def clip_filter(kept, drop=0.06, group_col=None, subject_col=None, min_subject=0.4):
+    """Split kept [(row, img, met)] into (kept, rejects). No `prompt` column -> no-op.
+    Reject when P(subject) < min_subject (an empty pot, an animal face), then the lowest `drop` per group by the
+    mean rank of prompt similarity and P(subject)."""
+    if not kept or "prompt" not in kept[0][0]:
+        return kept, []
+    rows = [r for r, _, _ in kept]
+    if group_col is None:
+        group_col = next((c for c in ("biome", "label", "cluster") if c in rows[0]), None)
+    if subject_col is None:
+        subject_col = "plant" if "plant" in rows[0] else None
+    subs = [str(r[subject_col]) if subject_col else None for r in rows]
+    sim, psub = clip_scores([img for _, img, _ in kept], [str(r["prompt"]) for r in rows], subs)
+    rej, alive = [], np.ones(len(kept), bool)
+    for i, p in enumerate(psub):
+        if p == p and p < min_subject:
+            alive[i] = False
+            rej.append({"seed": int(rows[i].get("seed", -1)), "reason": "no_subject", "p_subject": float(p)})
+    groups = np.array([str(r.get(group_col)) if group_col else "" for r in rows])
+    for g in np.unique(groups):
+        idx = np.where((groups == g) & alive)[0]
+        if len(idx) < 2:
+            continue
+        ranks = [np.argsort(np.argsort(sim[idx]))]
+        if not np.isnan(psub[idx]).any():
+            ranks.append(np.argsort(np.argsort(psub[idx])))
+        score = np.mean(ranks, 0)
+        for j in idx[np.argsort(score)[:int(round(drop * len(idx)))]]:
+            alive[j] = False
+            rej.append({"seed": int(rows[j].get("seed", -1)), "reason": "prompt_mismatch", "group": str(g),
+                        "clip_sim": float(sim[j]), "p_subject": float(psub[j])})
+    return [kv for kv, a in zip(kept, alive) if a], rej
+
+
 def png(img):
     b = io.BytesIO()
     Image.fromarray(img, "RGBA").save(b, "PNG")
     return b.getvalue()
 
 
-def run(src, out, k=32, embed="auto", worst=WORST_FRAC, dup_bits=DUP_BITS, log=print):
+def run(src, out, k=32, embed="auto", worst=WORST_FRAC, dup_bits=DUP_BITS, log=print, clip=0.0):
     kept, rejects = [], []
     for row, labels, pal, native in load_items(src):
         img, info = prep_one(labels, pal, native)
@@ -380,6 +457,9 @@ def run(src, out, k=32, embed="auto", worst=WORST_FRAC, dup_bits=DUP_BITS, log=p
             rejects.append({"seed": int(row.get("seed", -1)), "reason": info})
         else:
             kept.append((row, img, info))
+    if clip > 0:
+        kept, rj = clip_filter(kept, drop=clip)
+        rejects += rj
     # near-duplicates, first occurrence wins
     if kept:
         H = np.array([phash_rgb(img) for _, img, _ in kept])
@@ -441,6 +521,8 @@ if __name__ == "__main__":
     ap.add_argument("--k", type=int, default=32)
     ap.add_argument("--embed", choices=["auto", "dino", "pixel"], default="auto")
     ap.add_argument("--worst", type=float, default=WORST_FRAC, help="fraction rejected by style score")
+    ap.add_argument("--clip", type=float, nargs="?", const=0.06, default=0.0,
+                    help="prompt-match filter (needs torch + a prompt column): drop this fraction per group, default 0.06")
     a = ap.parse_args()
-    run(a.src, a.out, a.k, a.embed, a.worst)
+    run(a.src, a.out, a.k, a.embed, a.worst, clip=a.clip)
     sys.exit(0)

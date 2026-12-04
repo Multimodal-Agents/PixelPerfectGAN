@@ -162,10 +162,56 @@ def test_plants_sample(tmp_path):
     pd.read_parquet(PLANTS).head(60).to_parquet(src)
     df, rejects, summary = prep.run(src, str(tmp_path / "o.parquet"), k=4, embed="pixel")
     assert len(df) + len(rejects) == 60 and len(df) >= 45
-    assert all(r["reason"] in {"empty", "coverage", "too_many_colors", "broken_outline", "duplicate", "style_score"}
+    assert all(r["reason"] in {"empty", "coverage", "too_many_colors", "broken_outline", "duplicate", "style_score",
+                                     "no_subject", "prompt_mismatch"}
                for r in rejects)
     for b in df.image:
         im = np.asarray(Image.open(io.BytesIO(b)).convert("RGBA"))
         assert _mask_box(im)[1] == prep.BOTTOM
         assert len(np.unique(im[..., :3][im[..., 3] > 0], axis=0)) <= prep.MAX_COLORS
     assert set(df.cluster) <= set(range(4))
+
+
+def _rows_for_clip(n_groups=2, per=20):
+    kept = []
+    for g in range(n_groups):
+        for i in range(per):
+            seed = g * 100 + i
+            kept.append(({"seed": seed, "prompt": f"p{seed}", "biome": f"b{g}", "plant": "fern"},
+                         _box_sprite(20, 10), {}))
+    return kept
+
+
+def test_clip_filter_drops_no_subject_then_lowest_per_group(monkeypatch):
+    kept = _rows_for_clip()
+    sim = np.array([i % 20 for i in range(40)], float)          # seed x00 has the lowest similarity per group
+    psub = np.full(40, 0.9)
+    psub[[5, 25]] = 0.1                                          # an empty pot in each group
+    calls = {}
+
+    def fake(imgs, prompts, subjects):
+        calls["subjects"] = set(subjects)
+        return sim, psub
+    monkeypatch.setattr(prep, "clip_scores", fake)
+    out, rej = prep.clip_filter(kept, drop=0.06)
+    assert calls["subjects"] == {"fern"}
+    by = {(r["reason"], r["seed"]) for r in rej}
+    assert {("no_subject", 5), ("no_subject", 105)} <= by
+    assert {r["seed"] for r in rej if r["reason"] == "prompt_mismatch"} == {0, 100}   # round(0.06*19) = 1 per group
+    assert len(out) == 36
+
+
+def test_clip_filter_skips_without_prompt(monkeypatch):
+    monkeypatch.setattr(prep, "clip_scores", lambda *a: (_ for _ in ()).throw(AssertionError("called")))
+    kept = [({"seed": 0}, _box_sprite(20, 10), {})]
+    assert prep.clip_filter(kept) == (kept, [])
+
+
+def test_run_with_clip_logs_reasons(tmp_path, monkeypatch):
+    src, out = str(tmp_path / "in.parquet"), str(tmp_path / "out.parquet")
+    imgs = [_box_sprite(20, 10 + (k % 6), fill=(40 * k % 255, 90, 200)) for k in range(12)]
+    _write_parquet(src, imgs)
+    monkeypatch.setattr(prep, "clip_scores", lambda im, p, s: (np.arange(len(im), dtype=float), np.full(len(im), np.nan)))
+    df, rejects, summary = prep.run(src, out, k=2, embed="pixel", worst=0, clip=0.3)
+    assert summary["by_reason"].get("prompt_mismatch", 0) >= 1           # grouped by `label`, no subject column
+    assert all(r["reason"] in {"prompt_mismatch", "duplicate"} for r in rejects)
