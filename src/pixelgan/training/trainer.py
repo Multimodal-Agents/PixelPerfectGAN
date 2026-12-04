@@ -67,6 +67,45 @@ class GANTrainState(train_state.TrainState):
 # ADA (Adaptive Discriminator Augmentation) — simple version
 # ---------------------------------------------------------------------------
 
+def palette_adherence(rgb, cond, layout):
+    """Mean over sprite pixels of the squared [-1,1] distance to the nearest requested palette colour; rows with
+    the palette slot dropped (or no palette slot) count 0. bg = within 30 of the 40-grey."""
+    lay, flag0, _ = layout
+    hit = [(a, i) for i, (s, a, _, _) in enumerate(lay) if s == "palette"]
+    if not hit:
+        return jnp.zeros(())
+    a, i = hit[0]
+    q = cond[:, a:a + 24].reshape(-1, 1, 1, 8, 3)
+    qm = cond[:, a + 24:a + 32].reshape(-1, 1, 1, 8)
+    d = jnp.where(qm > 0, jnp.sum((rgb[..., None, :] - q) ** 2, -1), 1e3).min(-1)
+    fg = jax.lax.stop_gradient((jnp.sqrt(jnp.sum((rgb - (40.0 / 127.5 - 1.0)) ** 2, -1)) > 30.0 / 127.5).astype(rgb.dtype))
+    per = jnp.sum(d * fg, (1, 2)) / (jnp.sum(fg, (1, 2)) + 1.0)
+    on = cond[:, flag0 + i]
+    return jnp.sum(per * on) / (jnp.sum(on) + 1e-6)
+
+
+def _pal_swap_frac():
+    """PPGAN_PAL_SWAP, only with PPGAN_PAL_ADH on: swapped rows without the adherence loss teach G to ignore the palette."""
+    return float(os.environ.get("PPGAN_PAL_SWAP", "0")) if float(os.environ.get("PPGAN_PAL_ADH", "0")) > 0 else 0.0
+
+
+def palette_swap(cond, layout, frac, rng):
+    """G-step decorrelation: give `frac` of the rows (palette slot kept) another row's palette. Returns the
+    condition for G and the one for D, which has the palette slot dropped on swapped rows, so D judges realism
+    for the rest of the row and the adherence loss alone ties the colours to the swapped palette."""
+    lay, flag0, _ = layout
+    hit = [(a, b, i) for i, (s, a, b, _) in enumerate(lay) if s == "palette"]
+    if frac <= 0 or not hit:
+        return cond, cond
+    a, b, i = hit[0]
+    r1, r2 = jax.random.split(rng)
+    donor = cond[jax.random.permutation(r1, cond.shape[0])]
+    sw = (jax.random.bernoulli(r2, frac, (cond.shape[0],)) & (cond[:, flag0 + i] > 0) & (donor[:, flag0 + i] > 0))[:, None]
+    g_cond = cond.at[:, a:b].set(jnp.where(sw, donor[:, a:b], cond[:, a:b]))
+    keep = jnp.ones(cond.shape[1]).at[a:b].set(0).at[flag0 + i].set(0)
+    return g_cond, jnp.where(sw, cond * keep, cond)
+
+
 def _snap_st(images):
     """Straight-through palette snap for RGB fakes: nearest palette colour forward, identity gradient."""
     path = os.environ.get("PPGAN_SNAP_PALETTE")
@@ -270,8 +309,11 @@ def train_step_g(
     Returns updated g_state (with EMA) and loss metrics.
     """
     rng, noise_rng, aug_rng = jax.random.split(rng, 3)
+    d_condition = condition
     if condition is not None and generator.cond_type == "vector":
         condition = condvec.dropout(condition, generator.cond_layout, jax.random.fold_in(rng, 911))
+        condition, d_condition = palette_swap(condition, generator.cond_layout,
+                                              _pal_swap_frac(), jax.random.fold_in(rng, 912))
 
     g_ema_vars = g_state.ema_vars
 
@@ -279,6 +321,7 @@ def train_step_g(
     if lambda_ms > 0 and condition is not None and os.environ.get("PPGAN_MS_SAMECOND") == "1":
         _h = z.shape[0] // 2
         condition = condition.at[_h:2 * _h].set(condition[:_h])
+        d_condition = d_condition.at[_h:2 * _h].set(d_condition[:_h])
 
     def g_loss_fn(g_params):
         # mutable "ema" so the mapping net's w_avg (truncation centre) is actually tracked
@@ -304,7 +347,7 @@ def train_step_g(
         fake_aug = fake_aug + inst_sigma * jax.random.normal(jax.random.fold_in(aug_rng, 3), fake_aug.shape)
 
         fake_logits = discriminator.apply(
-            {"params": d_state.params}, fake_aug, _dc(generator, condition)
+            {"params": d_state.params}, fake_aug, _dc(generator, d_condition)
         )
 
         losses = compute_g_loss(
@@ -320,6 +363,12 @@ def train_step_g(
             _d = jnp.min(jnp.sum((fake_images[..., :3][..., None, :] - _pal) ** 2, -1), -1)
             losses["snap_pen"] = _pen * jnp.mean(_d)
             losses["total"] = losses["total"] + losses["snap_pen"]
+        # Palette adherence (vector runs): squared distance of each sprite pixel to the nearest colour of the
+        # requested palette, rows whose palette slot survived dropout only, weight PPGAN_PAL_ADH. Real sprites score 0.
+        _adh = float(os.environ.get("PPGAN_PAL_ADH", "0"))
+        if _adh > 0 and condition is not None and generator.cond_type == "vector":
+            losses["pal_adh"] = _adh * palette_adherence(fake_images[..., :3], condition, generator.cond_layout)
+            losses["total"] = losses["total"] + losses["pal_adh"]
         # Flatness: total variation between neighbouring sprite pixels (mask = not near the bg colour), weight PPGAN_TV.
         _tv = float(os.environ.get("PPGAN_TV", "0"))
         if _tv > 0:
@@ -858,6 +907,8 @@ class PixelGANTrainer:
                 ada_p = jnp.clip(ada_p + jnp.sign(dm["real_sign"] - ada_target) * ada_delta, 0.0, 1.0)
             out = {"g_loss": gm["total"], "d_loss": dm["total"], "d_real": dm["real"],
                    "d_fake": dm["fake"], "r1": dm["r1"], "ada_p": ada_p}
+            if "pal_adh" in gm:
+                out["pal_adh"] = gm["pal_adh"]
             return g_state, d_state, rng, ada_p, out
 
         # _fast_outer_jit=False runs the same two compiled steps as stock (used to prove equivalence)
@@ -919,6 +970,7 @@ class PixelGANTrainer:
                 elapsed = time.time() - t_start
                 print(f"Step {step:6d} | kimg {self.cur_kimg:6.1f} | G {last['g_loss']:.3f} | "
                       f"D {last['d_loss']:.3f} | R1 {max(t['r1'] for t in trace):.3f} | ADA {self.ada_p:.3f} | "
+                      + (f"PAL {np.mean([t['pal_adh'] for t in trace]):.4f} | " if "pal_adh" in last else "") +
                       f"{step / elapsed:.2f} steps/s", flush=True)
             if step % sample_every == 0 or step % checkpoint_every == 0:
                 self.ada_p = float(ada_p)

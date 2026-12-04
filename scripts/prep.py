@@ -1,6 +1,6 @@
 """Prep v2: turn any sprite collection into an aligned, on-style, curated 32x32 training parquet.
 
-  python prep.py IN OUT [--k 32] [--embed auto|dino|pixel] [--clip [FRAC]]
+  python prep.py IN OUT [--k 32] [--embed auto|dino|pixel] [--clip [FRAC]] [--min-subject P]
 
 IN is a folder of raw renders (flat light background, e.g. 512px FLUX) or an existing 32x32 parquet with an
 `image` PNG column. OUT is the parquet to write. Existing columns are kept (image replaced, n_colors updated) and
@@ -27,6 +27,7 @@ DARK = 64                           # luminance (0-255) below which a pixel alwa
 OUTLINE_MARGIN = 30                 # else an outline pixel must be this much darker than the fill beside it
 DUP_BITS = 10                       # RGB perceptual-hash distance (of 192 bits) at or under which a sprite is a duplicate
 WORST_FRAC = 0.05
+CLIP_DROP = 0.08                    # --clip: fraction dropped per group (0.08 on the core biome set, p3)
 OUTLINE_RGB = (20, 20, 20)
 
 
@@ -393,6 +394,12 @@ def _clip_img(img):
     return Image.fromarray(rgb).resize((224, 224), Image.NEAREST)
 
 
+def _feats(x):
+    """CLIP get_*_features: a tensor in transformers 4, a ModelOutput whose pooler_output is the projected
+    embedding in transformers 5."""
+    return x if hasattr(x, "float") else x.pooler_output
+
+
 def clip_scores(imgs, prompts, subjects):
     """CLIP (ViT-B/32) cosine of each sprite with its prompt, and P(subject) in a zero-shot vs NEGATIVES.
     subjects may hold None (no subject column): that sprite's P(subject) is NaN."""
@@ -405,7 +412,7 @@ def clip_scores(imgs, prompts, subjects):
     def text(t):
         with torch.no_grad():
             x = proc(text=list(t), return_tensors="pt", padding=True, truncation=True).to(dev)
-            e = model.get_text_features(**x)
+            e = _feats(model.get_text_features(**x))
         return torch.nn.functional.normalize(e.float(), dim=-1)
 
     sims, psub = [], []
@@ -413,7 +420,7 @@ def clip_scores(imgs, prompts, subjects):
     for i in range(0, len(imgs), 64):
         with torch.no_grad():
             x = proc(images=[_clip_img(im) for im in imgs[i:i + 64]], return_tensors="pt").to(dev)
-            ie = torch.nn.functional.normalize(model.get_image_features(**x).float(), dim=-1)
+            ie = torch.nn.functional.normalize(_feats(model.get_image_features(**x)).float(), dim=-1)
         te = text(prompts[i:i + 64])                     # long prompts truncate at 77 tokens; the subject leads
         sims += (ie * te).sum(-1).cpu().tolist()
         for j, s in enumerate(subjects[i:i + 64]):
@@ -426,10 +433,10 @@ def clip_scores(imgs, prompts, subjects):
     return np.array(sims), np.array(psub)
 
 
-def clip_filter(kept, drop=0.06, group_col=None, subject_col=None, min_subject=0.4):
+def clip_filter(kept, drop=CLIP_DROP, group_col=None, subject_col=None, min_subject=0.0):
     """Split kept [(row, img, met)] into (kept, rejects). No `prompt` column -> no-op.
-    Reject when P(subject) < min_subject (an empty pot, an animal face), then the lowest `drop` per group by the
-    mean rank of prompt similarity and P(subject)."""
+    Drops the lowest `drop` per group by the mean rank of prompt similarity and P(subject). min_subject > 0 also
+    rejects P(subject) below it first; off by default, since at 32x32 CLIP scores most potted plants as "an empty pot"."""
     if not kept or "prompt" not in kept[0][0]:
         return kept, []
     rows = [r for r, _, _ in kept]
@@ -466,7 +473,7 @@ def png(img):
     return b.getvalue()
 
 
-def run(src, out, k=32, embed="auto", worst=WORST_FRAC, dup_bits=DUP_BITS, log=print, clip=0.0):
+def run(src, out, k=32, embed="auto", worst=WORST_FRAC, dup_bits=DUP_BITS, log=print, clip=0.0, min_subject=0.0):
     kept, rejects = [], []
     for row, labels, pal, native in load_items(src):
         img, info = prep_one(labels, pal, native)
@@ -475,7 +482,7 @@ def run(src, out, k=32, embed="auto", worst=WORST_FRAC, dup_bits=DUP_BITS, log=p
         else:
             kept.append((row, img, info))
     if clip > 0:
-        kept, rj = clip_filter(kept, drop=clip)
+        kept, rj = clip_filter(kept, drop=clip, min_subject=min_subject)
         rejects += rj
     # near-duplicates, first occurrence wins
     if kept:
@@ -538,8 +545,10 @@ if __name__ == "__main__":
     ap.add_argument("--k", type=int, default=32)
     ap.add_argument("--embed", choices=["auto", "dino", "pixel"], default="auto")
     ap.add_argument("--worst", type=float, default=WORST_FRAC, help="fraction rejected by style score")
-    ap.add_argument("--clip", type=float, nargs="?", const=0.06, default=0.0,
-                    help="prompt-match filter (needs torch + a prompt column): drop this fraction per group, default 0.06")
+    ap.add_argument("--clip", type=float, nargs="?", const=CLIP_DROP, default=0.0,
+                    help=f"prompt-match filter (needs torch + a prompt column): drop this fraction per group, default {CLIP_DROP}")
+    ap.add_argument("--min-subject", type=float, default=float(os.environ.get("PPGAN_MIN_SUBJECT", 0)),
+                    help="with --clip, also reject P(subject) below this (absolute cut, off by default)")
     a = ap.parse_args()
-    run(a.src, a.out, a.k, a.embed, a.worst, clip=a.clip)
+    run(a.src, a.out, a.k, a.embed, a.worst, clip=a.clip, min_subject=a.min_subject)
     sys.exit(0)

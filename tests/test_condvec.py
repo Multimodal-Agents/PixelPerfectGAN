@@ -192,3 +192,57 @@ def test_vector_run_checkpoint_inference_and_sweep(tmp_path, monkeypatch):
                 "pal_dist", "pal_dist_shuf"):
         assert key in rec and rec[key] == rec[key], key
     assert rec["group_chance"] == 0.5
+
+
+def test_palette_adherence_zero_on_own_palette_and_off_when_dropped():
+    from pixelgan.training.trainer import palette_adherence
+    lay = condvec.make_layout(SLOTS, 4, condvec.DEFAULT_DROP)
+    bg, red, blk = (40 / 127.5 - 1,) * 3, (0.8, -0.6, -0.6), (-0.95, -0.95, -0.95)
+    img = np.tile(np.array(bg, np.float32), (2, 32, 32, 1))
+    img[:, 8:24, 8:24] = red; img[:, 8, 8:24] = blk
+    c = np.stack([condvec.vector_from(lay, palette=[[20, 20, 20], [230, 50, 50]], temp=0.5)] * 2)
+    # the stored palette is the 0-255 value / 127.5 - 1; set it to the exact pixel values
+    c[:, 0:6] = np.array([blk, red]).ravel()
+    img, c = jnp.asarray(img), jnp.asarray(c)
+    assert float(palette_adherence(img, c, lay)) < 1e-6
+    wrong = c.at[:, 3:6].set(jnp.array([-0.6, 0.8, -0.6]))          # ask for green instead of red
+    assert float(palette_adherence(img, wrong, lay)) > 0.5
+    off = wrong.at[:, lay[1] + 0].set(0.0)                            # palette flag dropped -> no term
+    assert float(palette_adherence(img, off, lay)) == 0.0
+    g = jax.grad(lambda x: palette_adherence(x, wrong, lay))(img)
+    assert np.isfinite(np.asarray(g)).all() and float(jnp.abs(g[:, 12, 12]).sum()) > 0
+    assert float(jnp.abs(g[:, 0, 0]).sum()) == 0                       # background pixels get no gradient
+
+
+def test_fast_path_logs_palette_adherence(tmp_path, monkeypatch, capsys):
+    from pixelgan.training.dataset import load_dataset
+    from pixelgan.training.trainer import PixelGANTrainer
+    for k in ("PPGAN_LABEL_COL", "PPGAN_CVEC_K"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PPGAN_FAST", "1"); monkeypatch.setenv("PPGAN_PAL_ADH", "1"); monkeypatch.setenv("PPGAN_PAL_SWAP", "0.5")
+    monkeypatch.setenv("PPGAN_CVEC", "palette,cluster,scalars,biome")
+    ds = load_dataset(path=_parquet(tmp_path), dataset_type="seed", image_size=32, image_channels=3, split="train")
+    cfg = _cfg("none"); cfg.arch.cond_type, cfg.arch.cond_layout = "vector", ds.cond_layout
+    tr = PixelGANTrainer(cfg, output_dir=str(tmp_path / "run"))
+    tr.fit(dataset=ds, steps=4, log_every=4, sample_every=100, checkpoint_every=100)
+    assert "PAL " in capsys.readouterr().out and np.isfinite(float(tr._fused_trace[-1]["pal_adh"]))
+
+
+def test_palette_swap_moves_palette_and_drops_it_for_d(monkeypatch):
+    from pixelgan.training.trainer import palette_swap, _pal_swap_frac
+    lay = condvec.make_layout(SLOTS, 4, condvec.DEFAULT_DROP)
+    c = jnp.asarray(condvec.build_matrix(_df(8, 4), SLOTS, 4))
+    c = c.at[0, lay[1]].set(0).at[0, :32].set(0)                        # row 0: palette already dropped
+    g, d = palette_swap(c, lay, 1.0, jax.random.PRNGKey(0))
+    moved = np.asarray((d[:, lay[1]] == 0) & (c[:, lay[1]] == 1))          # swapped rows (a donor may be the row itself)
+    assert not moved[0] and moved[1:].sum() >= 5                        # a donor with no palette leaves a row as is
+    assert not np.asarray(jnp.any(g[~moved, :32] != c[~moved, :32]))
+    assert np.allclose(g[:, 32:], c[:, 32:])                             # only the palette slot changes for G
+    assert (np.asarray(d[moved][:, :32]) == 0).all() and (np.asarray(d[moved][:, lay[1]]) == 0).all()
+    assert np.allclose(d[~moved], c[~moved]) and np.allclose(d[:, 32:lay[1]], c[:, 32:lay[1]])
+    g0, d0 = palette_swap(c, lay, 0.0, jax.random.PRNGKey(0))
+    assert g0 is c and d0 is c
+    monkeypatch.setenv("PPGAN_PAL_SWAP", "0.5"); monkeypatch.delenv("PPGAN_PAL_ADH", raising=False)
+    assert _pal_swap_frac() == 0.0                                       # swap needs the adherence loss
+    monkeypatch.setenv("PPGAN_PAL_ADH", "10")
+    assert _pal_swap_frac() == 0.5

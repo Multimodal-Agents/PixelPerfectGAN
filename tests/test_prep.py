@@ -1,4 +1,5 @@
 """Tests for scripts/prep.py (prep v2: alignment, style, curation, features)."""
+import pytest
 import io, json, os, sys
 import numpy as np
 import pandas as pd
@@ -193,12 +194,72 @@ def test_clip_filter_drops_no_subject_then_lowest_per_group(monkeypatch):
         calls["subjects"] = set(subjects)
         return sim, psub
     monkeypatch.setattr(prep, "clip_scores", fake)
-    out, rej = prep.clip_filter(kept, drop=0.06)
+    out, rej = prep.clip_filter(kept, drop=0.06, min_subject=0.4)
     assert calls["subjects"] == {"fern"}
     by = {(r["reason"], r["seed"]) for r in rej}
     assert {("no_subject", 5), ("no_subject", 105)} <= by
     assert {r["seed"] for r in rej if r["reason"] == "prompt_mismatch"} == {0, 100}   # round(0.06*19) = 1 per group
     assert len(out) == 36
+
+
+def test_clip_filter_default_is_relative_per_group(monkeypatch):
+    kept = _rows_for_clip()
+    sim = np.array([10.0 + i % 20 for i in range(40)])
+    psub = np.full(40, 0.9) - 0.01 * (np.arange(40) % 20)       # everything above any absolute cut but seed x19
+    psub[[19, 39]] = 0.1
+    monkeypatch.setattr(prep, "clip_scores", lambda *a: (sim, psub))
+    out, rej = prep.clip_filter(kept)                           # drop 0.08, no absolute cut
+    assert all(r["reason"] == "prompt_mismatch" for r in rej)
+    assert len(rej) == 4 and len(out) == 36                     # round(0.08*20) = 2 per group
+    assert {0, 100} <= {r["seed"] for r in rej}                 # lowest similarity
+    assert prep.CLIP_DROP == 0.08
+
+
+class _Out(dict):                                               # transformers 5 ModelOutput stand-in
+    def __getattr__(self, k):
+        try:
+            return self[k]
+        except KeyError:
+            raise AttributeError(k)
+
+
+class _T:                                                       # tensor stand-in (has .float)
+    def float(self):
+        return self
+
+
+def test_feats_unwraps_transformers5_output():
+    t = _T()
+    assert prep._feats(t) is t
+    assert prep._feats(_Out(pooler_output=t, last_hidden_state=None)) is t
+
+
+def test_clip_scores_with_wrapper_outputs(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import transformers
+    from transformers.modeling_outputs import BaseModelOutputWithPooling
+
+    class FakeModel:
+        def to(self, dev): return self
+        def eval(self): return self
+        def get_text_features(self, input_ids, **kw):
+            return BaseModelOutputWithPooling(pooler_output=torch.nn.functional.one_hot(input_ids[:, 0] % 4, 4).float())
+        def get_image_features(self, pixel_values, **kw):
+            return BaseModelOutputWithPooling(pooler_output=torch.ones(len(pixel_values), 4))
+
+    class FakeProc:
+        def __call__(self, text=None, images=None, **kw):
+            if text is not None:
+                ids = torch.tensor([[len(t)] for t in text])
+                return transformers.BatchEncoding({"input_ids": ids})
+            return transformers.BatchEncoding({"pixel_values": torch.zeros(len(images), 3, 4, 4)})
+
+    monkeypatch.setattr(transformers.CLIPModel, "from_pretrained", lambda *a, **k: FakeModel())
+    monkeypatch.setattr(transformers.CLIPProcessor, "from_pretrained", lambda *a, **k: FakeProc())
+    imgs = [_box_sprite(20, 10) for _ in range(3)]
+    sim, psub = prep.clip_scores(imgs, ["a", "bb", "ccc"], ["fern", None, "fern"])
+    assert sim.shape == (3,) and np.isfinite(sim).all()
+    assert np.isnan(psub[1]) and 0 <= psub[0] <= 1
 
 
 def test_clip_filter_skips_without_prompt(monkeypatch):
