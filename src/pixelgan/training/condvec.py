@@ -6,6 +6,7 @@ names); PPGAN_CVEC_K sets the cluster count (default: max cluster + 1); PPGAN_CV
 """
 from __future__ import annotations
 
+import json
 import os
 
 import numpy as np
@@ -48,6 +49,57 @@ def make_layout(slots: tuple, k: int, drops: dict) -> tuple:
     return tuple(out), pos, pos + len(slots)
 
 
+def norm_scalars(x):
+    """prep.py scalars (fill, colour count, symmetry, brightness) to roughly [-1, 1]."""
+    x = np.asarray(x, np.float32)
+    return np.stack([x[..., 0] * 4 - 1, x[..., 1] / 4 - 1, x[..., 2] * 2 - 1, x[..., 3] * 2 - 1], -1)
+
+
+def vector_from(layout: tuple, palette=None, cluster=None, scalars=None, temp=None, humid=None, tags=()):
+    """One condition row from user values. A slot with nothing given stays dropped (zeros, flag 0); all
+    slots dropped is the unconditional sample. palette: up to 8 RGB 0-255, sorted by luminance here."""
+    lay, flag0, dim = layout
+    v = np.zeros(dim, np.float32)
+    for i, (s, a, b, _) in enumerate(lay):
+        if s == "palette" and palette is not None:
+            p = np.asarray(palette, np.float32).reshape(-1, 3)[:8]
+            p = p[np.argsort(p @ np.array([0.299, 0.587, 0.114], np.float32))]
+            v[a:a + 3 * len(p)] = (p / 127.5 - 1).ravel()
+            v[a + 24:a + 24 + len(p)] = 1
+        elif s == "cluster" and cluster is not None:
+            v[a + int(cluster)] = 1
+        elif s == "scalars" and scalars is not None:
+            v[a:b] = norm_scalars(scalars)
+        elif s == "biome" and (temp is not None or humid is not None or tags):
+            v[a] = (0.5 if temp is None else temp) * 2 - 1
+            v[a + 1] = (0.5 if humid is None else humid) * 2 - 1
+            for t in tags:
+                v[a + 2 + TAGS.index(t)] = 1
+        else:
+            continue
+        v[flag0 + i] = 1
+    return v
+
+
+def layout_slots_k(layout: tuple) -> tuple:
+    """(slots, cluster count) of a layout, for build_matrix."""
+    lay = layout[0]
+    return tuple(s for s, *_ in lay), next((b - a for s, a, b, _ in lay if s == "cluster"), 0)
+
+
+def layout_json(layout: tuple) -> str:
+    return json.dumps(layout)
+
+
+def layout_from_json(s) -> tuple:
+    """Inverse of layout_json; "" (or a checkpoint without the key) -> ()."""
+    s = str(s) if s is not None else ""
+    if not s or s == "[]":
+        return ()
+    lay, flag0, dim = json.loads(s)
+    return tuple((n, int(a), int(b), float(p)) for n, a, b, p in lay), int(flag0), int(dim)
+
+
 def build_matrix(df, slots: tuple, k: int) -> np.ndarray:
     """[N, total_dim] float32 from prep.py / biome columns, every flag set."""
     (lay, flag0, dim) = make_layout(slots, k, {s: 0.0 for s in slots})
@@ -72,8 +124,7 @@ def build_matrix(df, slots: tuple, k: int) -> np.ndarray:
             m[np.arange(n), a + c] = 1.0
         elif s == "scalars":
             need("scalars")
-            fill, ncol, sym, bright = np.stack(df["scalars"].map(np.asarray).to_list()).T
-            m[:, a:b] = np.stack([fill * 4 - 1, ncol / 4 - 1, sym * 2 - 1, bright * 2 - 1], 1)
+            m[:, a:b] = norm_scalars(np.stack(df["scalars"].map(np.asarray).to_list()))
         elif s == "biome":
             need("temp", "humid", "tags")
             m[:, a] = df["temp"].to_numpy() * 2 - 1

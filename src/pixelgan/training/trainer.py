@@ -663,6 +663,7 @@ class PixelGANTrainer:
                 "step": step,
                 "cur_kimg": self.cur_kimg,
                 "ada_p": self.ada_p,
+                "cond_layout": condvec.layout_json(self.arch.cond_layout),   # rebuilds a "vector" G at inference
                 # inference.py needs the palette to turn argmax indices back into colours
                 "palette": None if self._last_palette is None else self._last_palette[0],
             }

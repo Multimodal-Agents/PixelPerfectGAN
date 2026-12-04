@@ -22,8 +22,9 @@ SIZE, FIT, BOTTOM = 32, 28, 30      # canvas, tallest content dimension, row the
 QUANT_K = 12                        # colours kept from a raw render before the ramp snap
 MAX_COLORS = 8
 FILL_BOUNDS = (0.05, 0.75)
-MAX_OUTLINE_GAP = 0.35              # boundary pixels that may be non-dark before the outline counts as broken
-DARK = 64                           # luminance (0-255) below which a pixel counts as outline
+MAX_OUTLINE_GAP = 0.5               # checked edge pixels that may fail outline_ok (and get closed) before it counts as broken
+DARK = 64                           # luminance (0-255) below which a pixel always counts as outline
+OUTLINE_MARGIN = 30                 # else an outline pixel must be this much darker than the fill beside it
 DUP_BITS = 10                       # RGB perceptual-hash distance (of 192 bits) at or under which a sprite is a duplicate
 WORST_FRAC = 0.05
 OUTLINE_RGB = (20, 20, 20)
@@ -205,19 +206,35 @@ def boundary(m: np.ndarray) -> np.ndarray:
     return m & ~inner
 
 
+def outline_ok(img: np.ndarray, b: np.ndarray, m: np.ndarray) -> np.ndarray:
+    """(checked, ok) over boundary pixels. ok: near-black, or clearly darker than the brightest interior
+    8-neighbour, so coloured (selout) outlines pass. Pixels with no interior neighbour (1-2px stems, blades,
+    tips) aren't checked: thin parts are routinely drawn without an outline."""
+    L = lum(img[..., :3])
+    inner = m & ~b
+    Li = np.where(inner, L, -1.0)
+    p = np.pad(Li, 1, constant_values=-1.0)
+    ref = np.max([p[1 + dy:SIZE + 1 + dy, 1 + dx:SIZE + 1 + dx] for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+                  if dy or dx], 0)
+    checked = b & (ref >= 0)
+    return checked, checked & ((L < DARK) | (L <= ref - OUTLINE_MARGIN))
+
+
 def close_outline(img: np.ndarray) -> tuple[np.ndarray, float]:
-    """Recolour non-dark silhouette pixels to the outline colour. Returns (img, gap fraction before closing)."""
+    """Recolour silhouette pixels that aren't outline to the nearest outline pixel's colour (keeps selout).
+    Returns (img, gap fraction before closing)."""
     m = img[..., 3] > 0
     b = boundary(m)
-    L = lum(img[..., :3])
-    dark = b & (L < DARK)
-    gap = float((b & ~dark).sum() / max(b.sum(), 1))
-    if dark.any():
-        oc = Counter(map(tuple, img[dark][:, :3])).most_common(1)[0][0]
-    else:
-        oc = OUTLINE_RGB
+    checked, ok = outline_ok(img, b, m)
+    gaps = checked & ~ok
+    gap = float(gaps.sum() / max(checked.sum(), 1))
     out = img.copy()
-    out[b & ~dark, :3] = oc
+    if gaps.any():
+        if ok.any():
+            _, (iy, ix) = ndimage.distance_transform_edt(~ok, return_indices=True)
+            out[gaps, :3] = img[iy[gaps], ix[gaps], :3]
+        else:
+            out[gaps, :3] = OUTLINE_RGB
     return out, gap
 
 

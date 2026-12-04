@@ -29,6 +29,12 @@ Usage:
 
     # Quality/diversity tradeoff via truncation
     python scripts/inference.py --checkpoint runs/... --truncation 0.5
+
+    # Condition-vector checkpoints (PPGAN_CVEC runs): a real row, or slots by hand; omitted slots are
+    # dropped, and nothing given at all is an unconditional sample
+    python scripts/inference.py --checkpoint runs/p3-cond --cond-from data.parquet --cond-row 7
+    python scripts/inference.py --checkpoint runs/p3-cond --cond-palette "#2b1d0e,#7a4a1f,#5fae3c,#f0d040" \
+        --temp 1 --humid 0
 """
 
 import sys
@@ -67,6 +73,16 @@ def parse_args():
                         help="Nearest-neighbor upscale for saved images")
     parser.add_argument("--dataset-type", default="seed",
                         choices=["seed", "text", "image_pair"])
+    c = parser.add_argument_group("condition vector (PPGAN_CVEC checkpoints)")
+    c.add_argument("--cond-from", default=None, help="prepped parquet to take condition rows (and biome names) from")
+    c.add_argument("--cond-row", default=None, help="comma-separated row numbers of --cond-from, cycled over samples")
+    c.add_argument("--biome", default=None, help="take temp/humid/tags from the first --cond-from row of this biome")
+    c.add_argument("--cond-palette", default=None, help="comma-separated #rrggbb, up to 8")
+    c.add_argument("--cond-cluster", type=int, default=None)
+    c.add_argument("--cond-scalars", default=None, help="fill,colours,symmetry,brightness as prep.py writes them")
+    c.add_argument("--temp", type=float, default=None)
+    c.add_argument("--humid", type=float, default=None)
+    c.add_argument("--tags", default="", help="comma-separated biome tags")
     return parser.parse_args()
 
 
@@ -140,6 +156,19 @@ def load_model(args):
             raise ValueError("palette_indexed checkpoint has no saved palette; re-save it with the current trainer")
         palette = np.asarray(ckpt["palette"], np.float32)  # [N, 3] in [-1, 1]
         print(f"  Output mode: palette_indexed ({cfg.arch.n_palette_colors} colours)")
+    from pixelgan.training import condvec
+    layout = condvec.layout_from_json(ckpt.get("cond_layout"))
+    if not layout and "cvec_fc1" in ckpt["g_ema_params"]:
+        # checkpoint saved before the layout was stored: rebuild it as the dataset did (PPGAN_CVEC, PPGAN_CVEC_K)
+        import os, pandas as pd
+        if not args.cond_from:
+            raise ValueError("condition-vector checkpoint without a stored layout: pass --cond-from and PPGAN_CVEC")
+        slots = condvec.enabled_slots()
+        k = int(os.environ.get("PPGAN_CVEC_K", 0)) or int(pd.read_parquet(args.cond_from, columns=["cluster"])["cluster"].max()) + 1
+        layout = condvec.make_layout(slots, k, condvec.drop_probs(slots))
+    if layout:
+        cfg.arch.cond_type, cfg.arch.cond_layout = "vector", layout
+        print(f"  Condition vector: {[s for s, *_ in layout[0]]}, dim {layout[2]}")
     generator = make_generator(cfg)
 
     # We only need EMA params for inference
@@ -188,6 +217,33 @@ def main():
 
     generator, ema_params, ema_vars, cfg, palette = load_model(args)
 
+    def cond(n):
+        """[n, dim] condition rows for a vector checkpoint, else None."""
+        layout = cfg.arch.cond_layout
+        if not layout:
+            return None
+        from pixelgan.training import condvec
+        df = None
+        if args.cond_from:
+            import pandas as pd
+            df = pd.read_parquet(args.cond_from)
+        if args.cond_row:
+            m = condvec.build_matrix(df, *condvec.layout_slots_k(layout))
+            rows = [int(r) for r in args.cond_row.split(",")]
+            return jnp.asarray(m[[rows[i % len(rows)] for i in range(n)]])
+        temp, humid, tags = args.temp, args.humid, [t for t in args.tags.split(",") if t]
+        if args.biome:
+            r = df[df["biome"] == args.biome].iloc[0]
+            temp = r["temp"] if temp is None else temp
+            humid = r["humid"] if humid is None else humid
+            tags = tags or [t for t in str(r["tags"]).split(",") if t]
+        pal = None if not args.cond_palette else [
+            [int(h.strip().lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)] for h in args.cond_palette.split(",")]
+        sc = None if not args.cond_scalars else [float(x) for x in args.cond_scalars.split(",")]
+        v = condvec.vector_from(layout, palette=pal, cluster=args.cond_cluster, scalars=sc,
+                                temp=temp, humid=humid, tags=tags)
+        return jnp.tile(jnp.asarray(v)[None], (n, 1))
+
     def _pal(n):
         return None if palette is None else jnp.tile(jnp.asarray(palette)[None], (n, 1, 1))
 
@@ -222,7 +278,7 @@ def main():
 
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
-            z, None,
+            z, cond(z.shape[0]),
             palette=_pal(z.shape[0]),
             truncation_psi=args.truncation,
             train=False,
@@ -305,7 +361,7 @@ def main():
 
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
-            z_interp, None,
+            z_interp, cond(z_interp.shape[0]),
             palette=_pal(z_interp.shape[0]),
             truncation_psi=args.truncation,
             train=False,
@@ -344,7 +400,7 @@ def main():
         z = jax.random.normal(jax.random.PRNGKey(args.seed_a), (n, z_dim))
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
-            z, None,
+            z, cond(z.shape[0]),
             palette=_pal(z.shape[0]),
             truncation_psi=args.truncation,
             train=False,

@@ -16,6 +16,7 @@ Performance targets vs StyleGAN3 (256×256 reference):
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -381,7 +382,7 @@ def get_config(size: int, **overrides) -> PixelGANConfig:
     if size not in SIZE_PRESETS:
         raise ValueError(f"size must be one of {VALID_SIZES}, got {size}")
 
-    cfg = SIZE_PRESETS[size]
+    cfg = copy.deepcopy(SIZE_PRESETS[size])  # callers mutate it; the preset must not change
 
     # Apply overrides
     for k, v in overrides.items():

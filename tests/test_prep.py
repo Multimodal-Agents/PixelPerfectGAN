@@ -215,3 +215,22 @@ def test_run_with_clip_logs_reasons(tmp_path, monkeypatch):
     df, rejects, summary = prep.run(src, out, k=2, embed="pixel", worst=0, clip=0.3)
     assert summary["by_reason"].get("prompt_mismatch", 0) >= 1           # grouped by `label`, no subject column
     assert all(r["reason"] in {"prompt_mismatch", "duplicate"} for r in rejects)
+
+
+def test_selout_outline_passes_and_closes_with_neighbour_colour():
+    im = _box_sprite(14, 14, y0=8, x0=8, fill=(120, 220, 80), outline=(70, 110, 30))   # dark-olive selout
+    im[16:22, 8, :3] = (150, 90, 40)                     # a brown run on the left edge
+    im[8, 12:16, :3] = (120, 220, 80)                    # 4 fill-coloured gaps on the top edge
+    checked, ok = prep.outline_ok(im, prep.boundary(im[..., 3] > 0), im[..., 3] > 0)
+    assert (checked & ~ok).sum() == 4                    # the olive and the brown (darker than the fill) both pass
+    out, gap = prep.close_outline(im)
+    assert tuple(out[8, 13, :3]) == (70, 110, 30)       # closed with the neighbouring outline colour
+    img, met = prep.prep_one(*prep.sprite_to_labels(im), True)
+    assert img is not None
+
+
+def test_thin_parts_not_checked():
+    im = _box_sprite(10, 10, y0=20, x0=10)
+    im[10:20, 14, :] = (90, 200, 60, 255)                # 1px green stem, no outline
+    checked, ok = prep.outline_ok(im, prep.boundary(im[..., 3] > 0), im[..., 3] > 0)
+    assert not checked[10:19, 14].any()

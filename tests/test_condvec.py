@@ -1,5 +1,5 @@
 """Condition vector (Phase 3): layout, dropout, G/D wiring, dataset + fast-path training, one-hot path intact."""
-import copy, io, os, sys
+import io, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
@@ -69,7 +69,7 @@ def test_dropout_zeroes_whole_slots_with_their_flag():
 
 
 def _cfg(cond):
-    cfg = copy.deepcopy(get_config(32, batch_size=8, dataset_type="seed", image_channels=3))  # presets are shared
+    cfg = get_config(32, batch_size=8, dataset_type="seed", image_channels=3)
     cfg.arch.output_mode = "rgb"
     cfg.arch.d_base_channels = 32
     if cond == "vector":
@@ -140,3 +140,55 @@ def test_fast_path_trains_each_mode(tmp_path, monkeypatch, mode):
     last = tr._fused_trace[-1]
     assert np.isfinite(float(last["g_loss"])) and np.isfinite(float(last["d_loss"]))
     assert (tmp_path / "run").exists()
+
+
+def test_get_config_returns_a_copy():
+    a = get_config(32); a.arch.cond_type = "vector"; a.training.batch_size = 3
+    b = get_config(32)
+    assert b.arch.cond_type == "none" and b.training.batch_size != 3
+
+
+def test_vector_from_and_layout_json():
+    lay = condvec.make_layout(SLOTS, 4, condvec.DEFAULT_DROP)
+    assert condvec.layout_from_json(condvec.layout_json(lay)) == lay
+    assert condvec.layout_from_json("") == ()
+    v = condvec.vector_from(lay, palette=[[255, 255, 255], [0, 0, 0]], temp=1.0, tags=["volcanic"])
+    assert np.allclose(v[:6], [-1, -1, -1, 1, 1, 1]) and v[24:26].sum() == 2
+    assert list(v[48:]) == [1, 0, 0, 1]                  # palette + biome given, cluster + scalars dropped
+    assert v[40] == 1 and v[41] == 0 and v[42 + condvec.TAGS.index("volcanic")] == 1
+    assert not condvec.vector_from(lay).any()            # nothing given = the unconditional sample
+
+
+def test_vector_run_checkpoint_inference_and_sweep(tmp_path, monkeypatch):
+    import json, subprocess
+    from pixelgan.training.dataset import load_dataset
+    from pixelgan.training.trainer import PixelGANTrainer
+    for k in ("PPGAN_LABEL_COL", "PPGAN_CVEC_K"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PPGAN_FAST", "1")
+    monkeypatch.setenv("PPGAN_CVEC", "palette,cluster,scalars,biome")
+    df = _df(16, 4)
+    df["biome"] = ["desert", "swamp"] * 8
+    path = str(tmp_path / "set.parquet"); df.to_parquet(path)
+    ds = load_dataset(path=path, dataset_type="seed", image_size=32, image_channels=3, split="train")
+    cfg = _cfg("none")
+    cfg.arch.cond_type, cfg.arch.cond_layout = "vector", ds.cond_layout
+    run = tmp_path / "run"
+    PixelGANTrainer(cfg, output_dir=str(run)).fit(dataset=ds, steps=4, log_every=4, sample_every=100, checkpoint_every=4)
+    root = os.path.join(os.path.dirname(__file__), "..")
+    env = dict(os.environ, JAX_PLATFORMS="cpu", PPGAN_CVEC="palette,cluster,scalars,biome")
+    for extra in (["--cond-from", path, "--cond-row", "0,1"], ["--cond-palette", "#203010,#80c040", "--temp", "1"], []):
+        r = subprocess.run([sys.executable, os.path.join(root, "scripts", "inference.py"), "--checkpoint", str(run / "checkpoints"),
+                            "--channels", "3", "--n-samples", "4", "--output", str(tmp_path / "inf")] + extra,
+                           env=env, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-2000:]
+        assert "Condition vector" in r.stdout and (tmp_path / "inf" / "generated_seeds.png").exists()
+    palj = tmp_path / "pal.json"; json.dump([[40, 40, 40], [200, 60, 60], [10, 10, 10], [90, 200, 60]], open(palj, "w"))
+    r = subprocess.run([sys.executable, os.path.join(root, "scripts", "variety_sweep.py"), str(run), path, str(palj), "--until", "4"],
+                       env=dict(env, PPGAN_STEPS="4"), capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    rec = json.loads((run / "variety.jsonl").read_text().splitlines()[-1])
+    for key in ("within", "sep", "colours_per_sprite", "nn_gen", "nn_real", "group_acc", "group_acc_real",
+                "pal_dist", "pal_dist_shuf"):
+        assert key in rec and rec[key] == rec[key], key
+    assert rec["group_chance"] == 0.5
