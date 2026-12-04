@@ -1,0 +1,171 @@
+"""Tests for scripts/prep.py (prep v2: alignment, style, curation, features)."""
+import io, json, os, sys
+import numpy as np
+import pandas as pd
+from PIL import Image
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import prep  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+PLANTS = os.path.join(ROOT, "sdgen", "data", "sprites_plants_32x32.parquet")
+
+
+def _box_sprite(h, w, y0=3, x0=2, fill=(200, 60, 60), outline=(10, 10, 10)):
+    im = np.zeros((32, 32, 4), np.uint8)
+    im[y0:y0 + h, x0:x0 + w] = (*outline, 255)
+    im[y0 + 1:y0 + h - 1, x0 + 1:x0 + w - 1] = (*fill, 255)
+    return im
+
+
+def _mask_box(img):
+    ys, xs = np.where(img[..., 3] > 0)
+    return ys.min(), ys.max(), xs.min(), xs.max()
+
+
+def _raw_render(h=300, w=160):
+    a = np.full((512, 512, 3), 250, np.uint8)
+    y0, x0 = 60, 300
+    a[y0:y0 + h, x0:x0 + w] = (15, 15, 15)
+    a[y0 + 16:y0 + h - 16, x0 + 16:x0 + w - 16] = (40, 170, 60)
+    return a
+
+
+def test_native_sprite_bottom_anchored_and_centred():
+    img, met = prep.prep_one(*prep.sprite_to_labels(_box_sprite(20, 9, y0=2, x0=1)), True)
+    y0, y1, x0, x1 = _mask_box(img)
+    assert y1 == prep.BOTTOM
+    assert (y1 - y0 + 1, x1 - x0 + 1) == (20, 9)          # fits already: pixel grid kept
+    assert abs((x0 + x1) / 2 - 15.5) <= 0.5
+
+
+def test_raw_render_fit_to_28_bottom_30():
+    labels, pal = prep.raw_to_labels(_raw_render())
+    img, met = prep.prep_one(labels, pal, False)
+    y0, y1, x0, x1 = _mask_box(img)
+    assert y1 == prep.BOTTOM and y1 - y0 + 1 == prep.FIT
+    assert x1 - x0 + 1 == round(160 * prep.FIT / 300)
+    assert met["n_colors"] == 2 and met["outline_gap"] == 0.0
+
+
+def test_oversized_native_sprite_is_refit():
+    img, _ = prep.prep_one(*prep.sprite_to_labels(_box_sprite(32, 12, y0=0)), True)
+    y0, y1, _, _ = _mask_box(img)
+    assert y1 - y0 + 1 == prep.FIT and y1 == prep.BOTTOM
+
+
+def test_ramp_snap_caps_each_hue_at_three_shades():
+    im = np.zeros((32, 32, 4), np.uint8)
+    for k, v in enumerate(np.linspace(80, 240, 6).astype(int)):
+        im[5 + k * 3:8 + k * 3, 5:20] = (20, v, 30, 255)
+    im[24:27, 5:20] = (200, 40, 40, 255)                     # a second hue stays separate
+    out = prep.ramp_snap(im)
+    cols = {tuple(c) for c in out[..., :3][out[..., 3] > 0]}
+    assert len(cols) == 4
+    assert (200, 40, 40) in cols
+
+
+def test_clean_lone_rules():
+    im = _box_sprite(16, 16, y0=8, x0=8)
+    im[2, 2] = (200, 60, 60, 255)                            # floating speck -> removed
+    im[12, 12] = 0                                           # 1px hole -> filled
+    im[14, 14] = (255, 255, 255, 255)                        # high-contrast dot (an eye) -> kept
+    im[17, 17] = (215, 70, 70, 255)                          # low-contrast speckle -> absorbed
+    out, n = prep.clean_lone(im)
+    assert out[2, 2, 3] == 0
+    assert out[12, 12, 3] == 255
+    assert tuple(out[14, 14]) == (255, 255, 255, 255)
+    assert tuple(out[17, 17, :3]) == (200, 60, 60)
+    assert n == 3
+
+
+def test_close_outline_measures_and_closes_gaps():
+    im = _box_sprite(12, 12, y0=10, x0=10)
+    im[10, 12:18, :3] = (200, 60, 60)                        # 6 of 44 boundary pixels light
+    out, gap = prep.close_outline(im)
+    assert abs(gap - 6 / 44) < 1e-9
+    b = prep.boundary(out[..., 3] > 0)
+    assert (prep.lum(out[b][:, :3]) < prep.DARK).all()
+
+
+def test_rejects_too_many_colors_and_coverage():
+    im = _box_sprite(26, 24, y0=2, x0=2)
+    hues = [(230, 30, 30), (30, 230, 30), (30, 30, 230), (230, 230, 30), (230, 30, 230),
+            (30, 230, 230), (240, 140, 20), (140, 20, 240), (120, 120, 120)]
+    for k, c in enumerate(hues):
+        im[4 + k * 2:6 + k * 2, 4:24, :3] = c
+    assert prep.prep_one(*prep.sprite_to_labels(im), True) == (None, "too_many_colors")
+    tiny = _box_sprite(3, 3)
+    assert prep.prep_one(*prep.sprite_to_labels(tiny), True) == (None, "coverage")
+
+
+def test_broken_outline_rejected():
+    im = _box_sprite(20, 20)
+    im[..., :3][im[..., 3] > 0] = (200, 60, 60)              # no dark outline at all
+    assert prep.prep_one(*prep.sprite_to_labels(im), True) == (None, "broken_outline")
+
+
+def test_features():
+    im = _box_sprite(20, 10)
+    im[8:10, 5:9, :3] = (250, 250, 250)
+    img, _ = prep.prep_one(*prep.sprite_to_labels(im), True)
+    pal, mask = prep.palette_feature(img)
+    pal = np.array(pal).reshape(8, 3)
+    assert mask == [1, 1, 1, 0, 0, 0, 0, 0]
+    L = prep.lum((pal[:3] + 1) * 127.5)
+    assert np.all(np.diff(L) > 0)
+    fill, ncol, sym, bright = prep.scalars(img)
+    assert ncol == 3 and sym == 1.0 and 0 < fill < 1 and 0 < bright < 1
+    d = prep.phash_rgb(img) != prep.phash_rgb(img[:, ::-1])
+    assert d.sum() <= prep.DUP_BITS
+
+
+def _write_parquet(path, imgs):
+    rows = []
+    for k, im in enumerate(imgs):
+        b = io.BytesIO(); Image.fromarray(im, "RGBA").save(b, "PNG")
+        rows.append({"seed": k, "image": b.getvalue(), "prompt": f"p{k}", "label": k % 3})
+    pd.DataFrame(rows).to_parquet(path, index=False)
+
+
+def test_run_dedups_keeps_columns_and_logs(tmp_path):
+    a = _box_sprite(20, 10)
+    b = _box_sprite(18, 14, fill=(60, 60, 200))
+    c = _box_sprite(22, 8, fill=(60, 200, 60))
+    src, out = str(tmp_path / "in.parquet"), str(tmp_path / "out.parquet")
+    _write_parquet(src, [a, b, a.copy(), c])
+    df, rejects, summary = prep.run(src, out, k=2, embed="pixel", worst=0)
+    assert list(df.seed) == [0, 1, 3]
+    assert rejects == [{"seed": 2, "reason": "duplicate", "of": 0, "dist": 0}]
+    for col in ("seed", "image", "prompt", "label", "n_colors", "palette", "palette_mask", "scalars", "cluster"):
+        assert col in df.columns
+    assert summary["by_reason"] == {"duplicate": 1}
+    assert [json.loads(l)["reason"] for l in open(str(tmp_path / "out.rejects.jsonl"))] == ["duplicate"]
+
+
+def test_raw_folder_input(tmp_path):
+    d = tmp_path / "raw"; d.mkdir()
+    Image.fromarray(_raw_render()).save(d / "00007.png")
+    Image.fromarray(_raw_render(200, 260)).save(d / "00009.png")
+    df, rejects, _ = prep.run(str(d), str(tmp_path / "o.parquet"), k=2, embed="pixel", worst=0)
+    assert list(df.seed) == [7, 9] and not rejects
+    for b in df.image:
+        y0, y1, x0, x1 = _mask_box(np.asarray(Image.open(io.BytesIO(b)).convert("RGBA")))
+        assert y1 == prep.BOTTOM and max(y1 - y0, x1 - x0) + 1 == prep.FIT
+
+
+def test_plants_sample(tmp_path):
+    if not os.path.exists(PLANTS):
+        import pytest
+        pytest.skip("plants parquet not present")
+    src = str(tmp_path / "p.parquet")
+    pd.read_parquet(PLANTS).head(60).to_parquet(src)
+    df, rejects, summary = prep.run(src, str(tmp_path / "o.parquet"), k=4, embed="pixel")
+    assert len(df) + len(rejects) == 60 and len(df) >= 45
+    assert all(r["reason"] in {"empty", "coverage", "too_many_colors", "broken_outline", "duplicate", "style_score"}
+               for r in rejects)
+    for b in df.image:
+        im = np.asarray(Image.open(io.BytesIO(b)).convert("RGBA"))
+        assert _mask_box(im)[1] == prep.BOTTOM
+        assert len(np.unique(im[..., :3][im[..., 3] > 0], axis=0)) <= prep.MAX_COLORS
+    assert set(df.cluster) <= set(range(4))
