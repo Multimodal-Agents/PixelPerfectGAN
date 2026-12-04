@@ -218,6 +218,9 @@ def main():
         **_ds_kwargs,
     )
     print(f"  Dataset size: {len(dataset)} samples")
+    if getattr(dataset, "cond_layout", ()):
+        cfg.arch.cond_type, cfg.arch.cond_layout = "vector", dataset.cond_layout
+        print(f"  Condition:     {[(s, b - a, p) for s, a, b, p in dataset.cond_layout[0]]}, dim {dataset.cond_layout[2]}")
 
     # Create trainer — clear previous run unless resuming or --no-clear
     clear = not args.resume and not args.no_clear

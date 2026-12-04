@@ -40,6 +40,7 @@ from flax.training import train_state
 from flax import traverse_util
 
 from ..models.generator import PixelArtGenerator, make_generator
+from . import condvec
 from ..models.discriminator import PixelArtDiscriminator, make_discriminator
 from ..models.palette_head import (
     PaletteLookup, palette_lookup, get_palette_temperature,
@@ -81,7 +82,9 @@ def _snap_st(images):
 
 
 def _dc(generator, condition):
-    """One-hot class labels for the projection discriminator (None when unconditional)."""
+    """One-hot class labels (or the condition vector) for the projection discriminator (None when unconditional)."""
+    if condition is not None and getattr(generator, "cond_type", "none") == "vector":
+        return condition * float(os.environ.get("PPGAN_DPROJ", "1"))
     if condition is None or getattr(generator, "cond_type", "none") != "class":
         return None
     if condition.ndim == 2:
@@ -177,6 +180,8 @@ def train_step_d(
     Returns updated d_state and loss metrics.
     """
     rng, noise_rng, aug_rng_real, aug_rng_fake = jax.random.split(rng, 4)
+    if condition is not None and generator.cond_type == "vector":   # fold_in keeps the other rng streams unchanged
+        condition = condvec.dropout(condition, generator.cond_layout, jax.random.fold_in(rng, 911))
 
     # Generate fake output (logits in palette mode, RGB in rgb mode)
     fake_output = generator.apply(
@@ -265,6 +270,8 @@ def train_step_g(
     Returns updated g_state (with EMA) and loss metrics.
     """
     rng, noise_rng, aug_rng = jax.random.split(rng, 3)
+    if condition is not None and generator.cond_type == "vector":
+        condition = condvec.dropout(condition, generator.cond_layout, jax.random.fold_in(rng, 911))
 
     g_ema_vars = g_state.ema_vars
 
@@ -476,8 +483,11 @@ class PixelGANTrainer:
         dummy_img = jnp.zeros((B, H, W, C))
 
         # Initialize generator (pass rng so noise_scale params are created)
-        _cond = self.arch.cond_type == "class"
-        dummy_c = (jnp.zeros((B, 2) if os.environ.get("PPGAN_COND2") else (B,), jnp.int32)) if _cond else None
+        _cond = self.arch.cond_type in ("class", "vector")
+        if self.arch.cond_type == "vector":
+            dummy_c = jnp.zeros((B, self.arch.cond_layout[2]), jnp.float32)
+        else:
+            dummy_c = (jnp.zeros((B, 2) if os.environ.get("PPGAN_COND2") else (B,), jnp.int32)) if _cond else None
         g_vars = self.generator.init(
             {"params": g_rng},
             dummy_z,
@@ -574,7 +584,7 @@ class PixelGANTrainer:
                 sample_palettes_jnp = jnp.array(sample_palettes_np)
 
             _sc = None
-            if self.arch.cond_type == "class" and getattr(self, "_last_cond", None) is not None:
+            if self.arch.cond_type in ("class", "vector") and getattr(self, "_last_cond", None) is not None:
                 _lc = np.asarray(self._last_cond)
                 _sc = jnp.asarray(np.resize(_lc, (n_samples,) + _lc.shape[1:]))
             images = generate_samples(self.generator, self.g_state, z, _sc, gen_rng,
@@ -707,7 +717,7 @@ class PixelGANTrainer:
         # Extract real images and conditioning from batch
         if tcfg.dataset_type == "seed":
             real_images = jnp.array(batch["image"])
-            condition = jnp.array(batch["label"]) if (self.arch.cond_type == "class" and "label" in batch) else None
+            condition = jnp.array(batch["label"]) if (self.arch.cond_type in ("class", "vector") and "label" in batch) else None
             if condition is not None:
                 self._last_cond = np.asarray(batch["label"])
         elif tcfg.dataset_type == "text":
@@ -880,7 +890,7 @@ class PixelGANTrainer:
                 pal[r] = d["palette"]
             data["palette"] = jnp.asarray(pal)
         labels = getattr(dataset, "_labels", None)
-        use_cond = self.arch.cond_type == "class" and labels is not None
+        use_cond = self.arch.cond_type in ("class", "vector") and labels is not None
         if use_cond:
             data["label"] = jnp.asarray(labels)
         step_fn = self._build_step_fn(data)

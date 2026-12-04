@@ -379,8 +379,9 @@ class PixelArtGenerator(nn.Module):
     base_channels: int = 256
     min_channels: int = 16
     use_noise: bool = True
-    cond_type: str = "none"  # "none", "class", "text", "image"
+    cond_type: str = "none"  # "none", "class", "text", "image", "vector"
     num_classes: int = 0
+    cond_layout: tuple = ()  # "vector" only (training/condvec.py)
     text_vocab_size: int = 1024
     text_embed_dim: int = 128
     image_cond_size: int = 32  # Input size for image encoder
@@ -393,7 +394,7 @@ class PixelArtGenerator(nn.Module):
         """Conditioning dimensionality for mapping network."""
         if self.cond_type == "none":
             return 0
-        elif self.cond_type == "class":
+        elif self.cond_type in ("class", "vector"):
             return self.w_dim  # embed to w_dim
         elif self.cond_type == "text":
             return self.text_embed_dim
@@ -450,6 +451,10 @@ class PixelArtGenerator(nn.Module):
                     self.num_classes, self.w_dim, name="class_embed"
                 )(_c)  # [B, w_dim]
 
+        elif self.cond_type == "vector" and condition is not None:
+            h = jax.nn.silu(nn.Dense(self.w_dim, name="cvec_fc1")(condition.astype(jnp.float32)))
+            c_embed = nn.Dense(self.w_dim, name="cvec_fc2")(h)  # [B, w_dim]
+
         elif self.cond_type == "text" and condition is not None:
             # Text tokens → embedding
             c_embed = TextEncoder(
@@ -468,7 +473,8 @@ class PixelArtGenerator(nn.Module):
                 name="image_encoder",
             )(condition, train)  # [B, z_dim]
 
-        _cap = float(os.environ.get("PPGAN_CLASS_CAP", "0"))
+        # the condition vector defaults to a bounded W offset (cap 1); PPGAN_CLASS_CAP=0 feeds it to the mapping input
+        _cap = float(os.environ.get("PPGAN_CLASS_CAP", "1" if self.cond_type == "vector" else "0"))
         # Map Z (+ conditioning) to W space
         ws = MappingNetwork(
             z_dim=self.z_dim,
@@ -536,6 +542,7 @@ def make_generator(cfg: "PixelGANConfig") -> PixelArtGenerator:
         use_noise=arch.noise_injection,
         cond_type=arch.cond_type,
         num_classes=arch.num_classes,
+        cond_layout=arch.cond_layout,
         text_vocab_size=arch.text_vocab_size,
         text_embed_dim=arch.text_embed_dim,
         output_mode=arch.output_mode,

@@ -57,6 +57,7 @@ class ArchConfig:
     # --- Conditioning ---
     cond_type: str = "none"       # "none", "class", "text", "image"
     num_classes: int = 0          # For class conditioning
+    cond_layout: tuple = ()       # "vector": condvec.make_layout(...) (slots, flag_start, dim)
     text_embed_dim: int = 128     # Text embedding dimension
     text_vocab_size: int = 1024   # Simple token vocabulary size
     text_max_length: int = 64     # Max text token length

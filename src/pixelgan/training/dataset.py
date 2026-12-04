@@ -344,8 +344,18 @@ class SeedDataset(ParquetDataset):
 
         super().__init__(*args, **kwargs)
         self._labels = None
+        self.cond_layout = ()
         _col = __import__("os").environ.get("PPGAN_LABEL_COL")
-        if _col:
+        if __import__("os").environ.get("PPGAN_CVEC"):
+            from . import condvec
+            import pandas as _pd
+            _df = _pd.read_parquet(_path)
+            _slots = condvec.enabled_slots()
+            _k = int(__import__("os").environ.get("PPGAN_CVEC_K", 0)) or (
+                int(_df["cluster"].max()) + 1 if "cluster" in _slots else 0)
+            self.cond_layout = condvec.make_layout(_slots, _k, condvec.drop_probs(_slots))
+            self._labels = condvec.build_matrix(_df, _slots, _k)
+        elif _col:
             import pandas as _pd
             self._labels = _pd.read_parquet(_path, columns=[_col])[_col].to_numpy().astype(np.int32)
             _col2 = __import__("os").environ.get("PPGAN_LABEL_COL2")
@@ -406,7 +416,7 @@ class SeedDataset(ParquetDataset):
             "z_seed": np.array(seeds, dtype=np.int64),   # [B]
         }
         if getattr(self, "_labels", None) is not None:
-            batch["label"] = np.array([self._labels[self._indices[(start_idx + i) % len(self)]] for i in range(batch_size)], np.int32)
+            batch["label"] = np.array([self._labels[self._indices[(start_idx + i) % len(self)]] for i in range(batch_size)], self._labels.dtype)
         if palettes is not None:
             batch["palette"] = np.stack(palettes)        # [B, N, 3]
         return batch
