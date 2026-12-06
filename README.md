@@ -16,6 +16,43 @@ The dataset pipeline includes a Python port of [**ZzSprite**](https://github.com
 
 ---
 
+## Procedural sprites: biomes and conditioning
+
+One 2.56M-parameter generator draws 32x32 plants for 24 biomes. The game passes a condition vector (biome
+temperature and humidity, tags, a palette, an auto-found shape cluster, a few scalars) and gets a sprite that fits.
+Every signal except the biome is computed from the sprites themselves, so the same recipe works on any sprite
+collection. The condition vector adds 0.99% params and no measurable step time.
+
+Real (left) vs generated from the same condition rows (right), a few of the 24 biomes:
+
+![Six biomes, real vs generated](docs/assets/procedural/biomes_examples.png)
+
+The temperature and humidity sliders on one seed, cold to hot (top: dry, bottom: wet):
+
+![Biome slider](docs/assets/procedural/biome_slider.png)
+
+The same recipe on a mixed set (creatures, items, weapons) with no labels at all, only image-derived signals.
+Real, unconditional, conditioned:
+
+![Mixed set, real vs uncond vs cond](docs/assets/procedural/mixed_examples.png)
+
+| run (45k steps, batch 128) | within-group variety (real) | group accuracy (real) |
+|---|---|---|
+| 24 biomes, conditioned | 0.150 (0.140) | biome 0.90 (0.93) |
+| mixed set, image signals only | 0.168 (0.173) | cluster 0.38 (0.46) |
+
+<details><summary>All 24 biomes</summary>
+
+![All 24 biomes, real vs generated](docs/assets/procedural/biomes_all24.png)
+
+</details>
+
+Training data is in [`datasets/`](datasets/) (Apache-2.0). Work in progress: the palette slot is still weak
+(the biome does most of the colouring), and seasons, statuses and a game-side sampler are next. See
+[PLAN-procedural-sprites.md](PLAN-procedural-sprites.md).
+
+---
+
 ## Highlights
 
 | Feature | PixelGAN | StyleGAN3 (256²) |
@@ -421,5 +458,5 @@ python scripts/train.py \
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache 2.0, see [LICENSE](LICENSE). Datasets in `datasets/` are under the same license.
 
