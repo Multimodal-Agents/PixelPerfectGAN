@@ -47,8 +47,22 @@ Real, unconditional, conditioned:
 
 </details>
 
-Training data is in [`datasets/`](datasets/) (Apache-2.0). Work in progress: the palette slot is still weak
-(the biome does most of the colouring), and seasons, statuses and a game-side sampler are next. See
+What makes it work:
+
+- **Pixel-perfect fixes**: the mapping net applied its lr twice (W ~1e-13, so G ignored z), the palette lookup is a
+  hard one-hot with a straight-through gradient, indexed data keeps transparency and outlines, ADA is palette-safe,
+  and EMA / `w_avg` actually update. Regression tests in `tests/test_pixel_perfect.py`.
+- **Speed**: `PPGAN_FAST=1` keeps data on device and runs one jitted D+G step, the modulated conv is one shared-kernel
+  conv, and JAX compiles are cached.
+- **Prep v2** (`scripts/prep.py`): bottom-anchored alignment, outline and colour-ramp clean-up, dedupe, a CLIP
+  prompt-match filter, and the auto `palette` / `scalars` / DINOv2 `cluster` columns. Works on any sprite folder.
+- **Condition vector** (`PPGAN_CVEC=palette,cluster,scalars,biome`): per-slot dropout so the game can pass any subset
+  or nothing, a bounded offset in W for G, and a projection term in D.
+- **Palette slot** (`PPGAN_PAL_ADH`, `PPGAN_PAL_SWAP`): an adherence loss plus palette swaps across rows, so a swapped
+  palette actually recolours the sprite. Full GPU run in progress.
+
+Training data is in [`datasets/`](datasets/) (Apache-2.0), rendered with FLUX.2-klein-4B and ready for the Hugging
+Face Hub. Next up: seasons and statuses, a game-side sampler (generate N, keep the best), ONNX export. See
 [PLAN-procedural-sprites.md](PLAN-procedural-sprites.md).
 
 ---
