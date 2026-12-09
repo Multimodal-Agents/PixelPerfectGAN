@@ -262,6 +262,8 @@ def make_discriminator(cfg: "PixelGANConfig") -> PixelArtDiscriminator:
     cond_dim = 0
     if arch.cond_type in ("class", "text", "image"):
         cond_dim = arch.text_embed_dim if arch.cond_type == "text" else arch.w_dim
+    elif arch.cond_type == "vector":
+        cond_dim = arch.cond_layout[2]       # linear embed of the raw condition vector (cmap)
 
     return PixelArtDiscriminator(
         image_size=arch.image_size,

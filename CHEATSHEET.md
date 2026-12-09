@@ -37,7 +37,7 @@ Use a **fixed k=4** so it matches `--palette-colors 5` exactly.
 ```bash
 .venv-wsl/bin/python scripts/convert_to_indexed.py \
   --input datasets/sprites/sprites_seed_64x64_trees.parquet \
-  --global-palette --k 4
+  --global-palette --max-colors 4
 ```
 
 Result: `sprites_seed_64x64_trees_indexed_global.parquet`
@@ -208,4 +208,4 @@ Message: `fix: decay lambda_entropy to 0 by step 15k — prevents late-training 
 - **`ScopeParamNotFoundError`** → Flax param registration bug; check git is on latest commit.
 - **OOM / CUDA crash** → add `--no-prealloc` or reduce `--batch-size`.
 - **All sprites same dark gray** → generator stuck outputting slot 0 (transparent). Check entropy decay is working (lambda_entropy should print decreasing values toward 0).
-- **Wrong colors** → palette mismatch: k in Step 2 must equal `--palette-colors - 1` in Step 3. Use `--k 4` in convert + `--palette-colors 5` in train.
+- **Wrong colors** → palette mismatch: `--max-colors` in Step 2 must equal `--palette-colors - 1` in Step 3. Use `--max-colors 4` in convert + `--palette-colors 5` in train.

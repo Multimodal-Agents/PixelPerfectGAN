@@ -24,6 +24,7 @@ Performance design:
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from functools import partial
@@ -39,6 +40,7 @@ from flax.training import train_state
 from flax import traverse_util
 
 from ..models.generator import PixelArtGenerator, make_generator
+from . import condvec
 from ..models.discriminator import PixelArtDiscriminator, make_discriminator
 from ..models.palette_head import (
     PaletteLookup, palette_lookup, get_palette_temperature,
@@ -65,6 +67,72 @@ class GANTrainState(train_state.TrainState):
 # ADA (Adaptive Discriminator Augmentation) — simple version
 # ---------------------------------------------------------------------------
 
+def palette_adherence(rgb, cond, layout):
+    """Mean over sprite pixels of the squared [-1,1] distance to the nearest requested palette colour; rows with
+    the palette slot dropped (or no palette slot) count 0. bg = within 30 of the 40-grey."""
+    lay, flag0, _ = layout
+    hit = [(a, i) for i, (s, a, _, _) in enumerate(lay) if s == "palette"]
+    if not hit:
+        return jnp.zeros(())
+    a, i = hit[0]
+    q = cond[:, a:a + 24].reshape(-1, 1, 1, 8, 3)
+    qm = cond[:, a + 24:a + 32].reshape(-1, 1, 1, 8)
+    d = jnp.where(qm > 0, jnp.sum((rgb[..., None, :] - q) ** 2, -1), 1e3).min(-1)
+    fg = jax.lax.stop_gradient((jnp.sqrt(jnp.sum((rgb - (40.0 / 127.5 - 1.0)) ** 2, -1)) > 30.0 / 127.5).astype(rgb.dtype))
+    per = jnp.sum(d * fg, (1, 2)) / (jnp.sum(fg, (1, 2)) + 1.0)
+    on = cond[:, flag0 + i]
+    return jnp.sum(per * on) / (jnp.sum(on) + 1e-6)
+
+
+def _pal_swap_frac():
+    """PPGAN_PAL_SWAP, only with PPGAN_PAL_ADH on: swapped rows without the adherence loss teach G to ignore the palette."""
+    return float(os.environ.get("PPGAN_PAL_SWAP", "0")) if float(os.environ.get("PPGAN_PAL_ADH", "0")) > 0 else 0.0
+
+
+def palette_swap(cond, layout, frac, rng):
+    """G-step decorrelation: give `frac` of the rows (palette slot kept) another row's palette. Returns the
+    condition for G and the one for D, which has the palette slot dropped on swapped rows, so D judges realism
+    for the rest of the row and the adherence loss alone ties the colours to the swapped palette."""
+    lay, flag0, _ = layout
+    hit = [(a, b, i) for i, (s, a, b, _) in enumerate(lay) if s == "palette"]
+    if frac <= 0 or not hit:
+        return cond, cond
+    a, b, i = hit[0]
+    r1, r2 = jax.random.split(rng)
+    donor = cond[jax.random.permutation(r1, cond.shape[0])]
+    sw = (jax.random.bernoulli(r2, frac, (cond.shape[0],)) & (cond[:, flag0 + i] > 0) & (donor[:, flag0 + i] > 0))[:, None]
+    g_cond = cond.at[:, a:b].set(jnp.where(sw, donor[:, a:b], cond[:, a:b]))
+    keep = jnp.ones(cond.shape[1]).at[a:b].set(0).at[flag0 + i].set(0)
+    return g_cond, jnp.where(sw, cond * keep, cond)
+
+
+def _snap_st(images):
+    """Straight-through palette snap for RGB fakes: nearest palette colour forward, identity gradient."""
+    path = os.environ.get("PPGAN_SNAP_PALETTE")
+    if not path:
+        return images
+    import json as _json
+    pal = jnp.asarray(_json.load(open(path)), jnp.float32) / 127.5 - 1.0  # [N,3] uint8 -> [-1,1]
+    rgb = images[..., :3]
+    d = jnp.sum((rgb[..., None, :] - pal) ** 2, -1)
+    snapped = pal[jnp.argmin(d, -1)]
+    out = rgb + jax.lax.stop_gradient(snapped - rgb)
+    return out if images.shape[-1] == 3 else jnp.concatenate([out, images[..., 3:]], -1)
+
+
+def _dc(generator, condition):
+    """One-hot class labels (or the condition vector) for the projection discriminator (None when unconditional)."""
+    if condition is not None and getattr(generator, "cond_type", "none") == "vector":
+        return condition * float(os.environ.get("PPGAN_DPROJ", "1"))
+    if condition is None or getattr(generator, "cond_type", "none") != "class":
+        return None
+    if condition.ndim == 2:
+        return jnp.concatenate([jax.nn.one_hot(condition[:, 0], generator.num_classes),
+                                jax.nn.one_hot(condition[:, 1], int(os.environ.get("PPGAN_COND2", "1")))], -1)
+    # PPGAN_DPROJ scales the projection term (one-hot is linear in it), e.g. 0.5 halves D's label pull.
+    return jax.nn.one_hot(condition, generator.num_classes) * float(os.environ.get("PPGAN_DPROJ", "1"))
+
+
 def ada_augment(
     images: jnp.ndarray,    # [B, H, W, C]
     p: float,               # augmentation probability [0, 1]
@@ -73,13 +141,12 @@ def ada_augment(
     """
     Apply random augmentations to images with probability p.
 
-    For pixel art we use only:
+    For pixel art we use only pixel-exact transforms:
       - Horizontal flip
-      - Vertical flip (less common, but helps)
-      - 90° rotations
-      - Color jitter (slight brightness/contrast)
+      - 90°/180°/270° rotations (with hflip this covers all 8 dihedral symmetries)
 
     We intentionally AVOID:
+      - Colour jitter (pushes pixels off the palette, and touched alpha in RGBA)
       - Blurring (destroys pixel art crispness)
       - Translation (affects pixel-perfect alignment)
       - Scaling (would need resize)
@@ -92,30 +159,34 @@ def ada_augment(
     Returns:
         Augmented images [B, H, W, C]
     """
-    rng1, rng2, rng3, rng4 = jax.random.split(rng, 4)
+    rng1, rng2, rng3 = jax.random.split(rng, 3)
     B = images.shape[0]
 
-    # Horizontal flip with prob p
     do_hflip = jax.random.uniform(rng1, (B,)) < p
-    images = jnp.where(
-        do_hflip[:, None, None, None],
-        images[:, :, ::-1, :],
-        images
-    )
+    images = jnp.where(do_hflip[:, None, None, None], images[:, :, ::-1, :], images)
 
-    # 90° rotation with prob p/2 (rarer for typical sprites)
-    do_rot = jax.random.uniform(rng2, (B,)) < (p * 0.5)
-    rotated = jnp.rot90(images, k=1, axes=(1, 2))
-    images = jnp.where(do_rot[:, None, None, None], rotated, images)
+    # Random multiple of 90 degrees (applied with prob p). Pure index permutations:
+    # every output pixel is an input pixel, so the palette and pixel grid survive.
+    do_rot = jax.random.uniform(rng2, (B,)) < p
+    k = jnp.where(do_rot, jax.random.randint(rng3, (B,), 1, 4), 0)
+    rots = jnp.stack([jnp.rot90(images, r, axes=(1, 2)) for r in range(4)])  # [4,B,H,W,C]
+    images = rots[k, jnp.arange(B)]
 
-    # Slight brightness jitter with prob p
-    do_bright = jax.random.uniform(rng3, (B,)) < p
-    bright_delta = jax.random.uniform(rng4, (B, 1, 1, 1), minval=-0.1, maxval=0.1)
-    images = jnp.where(
-        do_bright[:, None, None, None],
-        jnp.clip(images + bright_delta, -1.0, 1.0),
-        images
-    )
+    # Experiment: DiffAugment-style translation + cutout, always on, pixel-exact
+    # (integer roll; cutout fills with the rendered background colour (40,40,40)).
+    if os.environ.get("PPGAN_DIFFAUG") == "1":
+        H, W = images.shape[1], images.shape[2]
+        r4, r5, r6 = jax.random.split(jax.random.fold_in(rng, 11), 3)
+        m = max(1, H // 8)
+        sh = jax.random.randint(r4, (B, 2), -m, m + 1)
+        images = jax.vmap(lambda im, s: jnp.roll(im, (s[0], s[1]), axis=(0, 1)))(images, sh)
+        c = H // 4
+        cy = jax.random.randint(r5, (B,), 0, H - c + 1)
+        cx = jax.random.randint(r6, (B,), 0, W - c + 1)
+        yy = jnp.arange(H)[None, :, None]; xx = jnp.arange(W)[None, None, :]
+        box = (yy >= cy[:, None, None]) & (yy < cy[:, None, None] + c) & (xx >= cx[:, None, None]) & (xx < cx[:, None, None] + c)
+        bg = jnp.array([40.0 / 127.5 - 1.0] * 3 + [-1.0] * (images.shape[-1] - 3))  # RGBA: cutout is transparent
+        images = jnp.where(box[..., None], bg, images)
 
     return images
 
@@ -140,6 +211,7 @@ def train_step_d(
     palette: jnp.ndarray,              # [B, N, 3] per-sample palette (ignored in rgb mode)
     temperature: float,                # Softmax temperature for PaletteLookup
     output_mode: str,                  # "rgb" | "palette_indexed"  (static)
+    inst_sigma: float = 0.0,           # instance noise std on D inputs (traced)
 ) -> tuple[train_state.TrainState, dict]:
     """
     Discriminator training step.
@@ -147,6 +219,8 @@ def train_step_d(
     Returns updated d_state and loss metrics.
     """
     rng, noise_rng, aug_rng_real, aug_rng_fake = jax.random.split(rng, 4)
+    if condition is not None and generator.cond_type == "vector":   # fold_in keeps the other rng streams unchanged
+        condition = condvec.dropout(condition, generator.cond_layout, jax.random.fold_in(rng, 911))
 
     # Generate fake output (logits in palette mode, RGB in rgb mode)
     fake_output = generator.apply(
@@ -154,24 +228,36 @@ def train_step_d(
         z,
         condition,
         palette,
-        train=False,
+        train=True,
         rng=noise_rng,
         mutable=False,
     )
     if output_mode == "palette_indexed":
         # Convert palette logits → RGB so D always receives 3-channel images
-        fake_images = palette_lookup(fake_output, palette, temperature)
+        if os.environ.get("PPGAN_GUMBEL") == "1":
+            fake_output = fake_output + jax.random.gumbel(jax.random.fold_in(noise_rng, 7), fake_output.shape)
+        if os.environ.get("PPGAN_SOFT") == "1":
+            _pr = jax.nn.softmax(fake_output / temperature, axis=-1)
+            fake_images = jnp.einsum("bhwn,bnc->bhwc", _pr, palette) if palette.ndim == 3 else jnp.einsum("bhwn,nc->bhwc", _pr, palette)
+        else:
+            if os.environ.get("PPGAN_SOFT") == "1":
+                _pr = jax.nn.softmax(fake_output / temperature, axis=-1)
+                fake_images = jnp.einsum("bhwn,bnc->bhwc", _pr, palette) if palette.ndim == 3 else jnp.einsum("bhwn,nc->bhwc", _pr, palette)
+            else:
+                fake_images = palette_lookup(fake_output, palette, temperature)
     else:
-        fake_images = fake_output
+        fake_images = _snap_st(fake_output)
     fake_images = jax.lax.stop_gradient(fake_images)
 
     # Apply ADA augmentation
     real_aug = ada_augment(real_images, ada_p, aug_rng_real)
     fake_aug = ada_augment(fake_images, ada_p, aug_rng_fake)
+    real_aug = real_aug + inst_sigma * jax.random.normal(jax.random.fold_in(aug_rng_real, 3), real_aug.shape)
+    fake_aug = fake_aug + inst_sigma * jax.random.normal(jax.random.fold_in(aug_rng_fake, 3), fake_aug.shape)
 
     def d_loss_fn(d_params):
-        real_logits = discriminator.apply({"params": d_params}, real_aug)
-        fake_logits = discriminator.apply({"params": d_params}, fake_aug)
+        real_logits = discriminator.apply({"params": d_params}, real_aug, _dc(generator, condition))
+        fake_logits = discriminator.apply({"params": d_params}, fake_aug, _dc(generator, condition))
 
         losses = compute_d_loss(real_logits, fake_logits)
         total = losses["total"]
@@ -181,7 +267,7 @@ def train_step_d(
         if apply_r1:
             def d_logit_sum(images):
                 return jnp.sum(
-                    discriminator.apply({"params": d_params}, images)
+                    discriminator.apply({"params": d_params}, images, _dc(generator, condition))
                 )
             r1_grads = jax.grad(d_logit_sum)(real_aug)
             r1_penalty = jnp.mean(jnp.sum(r1_grads ** 2, axis=(1, 2, 3)))
@@ -199,7 +285,7 @@ def train_step_d(
     return d_state, metrics
 
 
-@partial(jax.jit, static_argnums=(0, 1, 11))
+@partial(jax.jit, static_argnums=(0, 1, 11), static_argnames=("lambda_ms",))
 def train_step_g(
     generator: PixelArtGenerator,
     discriminator: PixelArtDiscriminator,
@@ -214,6 +300,8 @@ def train_step_g(
     temperature: float,               # Softmax temperature for PaletteLookup
     output_mode: str,                 # "rgb" | "palette_indexed"  (static)
     lambda_entropy: float = 0.0,      # Slot entropy regularisation weight (decays over time)
+    lambda_ms: float = 0.0,           # mode-seeking weight (static)
+    inst_sigma: float = 0.0,          # instance noise std on D inputs (traced)
 ) -> tuple[GANTrainState, dict]:
     """
     Generator training step.
@@ -221,30 +309,45 @@ def train_step_g(
     Returns updated g_state (with EMA) and loss metrics.
     """
     rng, noise_rng, aug_rng = jax.random.split(rng, 3)
+    d_condition = condition
+    if condition is not None and generator.cond_type == "vector":
+        condition = condvec.dropout(condition, generator.cond_layout, jax.random.fold_in(rng, 911))
+        condition, d_condition = palette_swap(condition, generator.cond_layout,
+                                              _pal_swap_frac(), jax.random.fold_in(rng, 912))
 
     g_ema_vars = g_state.ema_vars
 
+    # MSGAN pairs must share a label, else the term just rewards the label difference.
+    if lambda_ms > 0 and condition is not None and os.environ.get("PPGAN_MS_SAMECOND") == "1":
+        _h = z.shape[0] // 2
+        condition = condition.at[_h:2 * _h].set(condition[:_h])
+        d_condition = d_condition.at[_h:2 * _h].set(d_condition[:_h])
+
     def g_loss_fn(g_params):
-        fake_output = generator.apply(
+        # mutable "ema" so the mapping net's w_avg (truncation centre) is actually tracked
+        fake_output, new_vars = generator.apply(
             {"params": g_params, "ema": g_ema_vars},
             z,
             condition,
             palette,
             train=True,
             rng=noise_rng,
-            mutable=False,
+            mutable=["ema"],
         )
         if output_mode == "palette_indexed":
             # palette_lookup is fully differentiable — gradients flow into G
+            if os.environ.get("PPGAN_GUMBEL") == "1":
+                fake_output = fake_output + jax.random.gumbel(jax.random.fold_in(noise_rng, 7), fake_output.shape)
             fake_images = palette_lookup(fake_output, palette, temperature)
         else:
-            fake_images = fake_output
+            fake_images = _snap_st(fake_output)
 
         # Augment fake images before discriminating
         fake_aug = ada_augment(fake_images, ada_p, aug_rng)
+        fake_aug = fake_aug + inst_sigma * jax.random.normal(jax.random.fold_in(aug_rng, 3), fake_aug.shape)
 
         fake_logits = discriminator.apply(
-            {"params": d_state.params}, fake_aug
+            {"params": d_state.params}, fake_aug, _dc(generator, d_condition)
         )
 
         losses = compute_g_loss(
@@ -252,13 +355,47 @@ def train_step_g(
             palette_logits=(fake_output if output_mode == "palette_indexed" else None),
             lambda_entropy=lambda_entropy,
         )
-        return losses["total"], {**losses, "fake_images": fake_images}
+        # Distance from each fake pixel to its nearest palette colour (RGB mode), weight PPGAN_SNAP_PEN.
+        _pen = float(os.environ.get("PPGAN_SNAP_PEN", "0"))
+        if _pen > 0 and output_mode != "palette_indexed" and os.environ.get("PPGAN_PEN_PALETTE"):
+            import json as _json
+            _pal = jnp.asarray(_json.load(open(os.environ["PPGAN_PEN_PALETTE"])), jnp.float32) / 127.5 - 1.0
+            _d = jnp.min(jnp.sum((fake_images[..., :3][..., None, :] - _pal) ** 2, -1), -1)
+            losses["snap_pen"] = _pen * jnp.mean(_d)
+            losses["total"] = losses["total"] + losses["snap_pen"]
+        # Palette adherence (vector runs): squared distance of each sprite pixel to the nearest colour of the
+        # requested palette, rows whose palette slot survived dropout only, weight PPGAN_PAL_ADH. Real sprites score 0.
+        _adh = float(os.environ.get("PPGAN_PAL_ADH", "0"))
+        if _adh > 0 and condition is not None and generator.cond_type == "vector":
+            losses["pal_adh"] = _adh * palette_adherence(fake_images[..., :3], condition, generator.cond_layout)
+            losses["total"] = losses["total"] + losses["pal_adh"]
+        # Flatness: total variation between neighbouring sprite pixels (mask = not near the bg colour), weight PPGAN_TV.
+        _tv = float(os.environ.get("PPGAN_TV", "0"))
+        if _tv > 0:
+            _rgb = fake_images[..., :3]
+            _m = jax.lax.stop_gradient((jnp.sqrt(jnp.sum((_rgb - (40.0 / 127.5 - 1.0)) ** 2, -1)) > 30.0 / 127.5).astype(jnp.float32))
+            _mx = _m[:, :, 1:] * _m[:, :, :-1]
+            _my = _m[:, 1:] * _m[:, :-1]
+            _dx = jnp.sum(jnp.abs(_rgb[:, :, 1:] - _rgb[:, :, :-1]), -1) * _mx
+            _dy = jnp.sum(jnp.abs(_rgb[:, 1:] - _rgb[:, :-1]), -1) * _my
+            losses["tv"] = _tv * (jnp.sum(_dx) + jnp.sum(_dy)) / (jnp.sum(_mx) + jnp.sum(_my) + 1.0)
+            losses["total"] = losses["total"] + losses["tv"]
+        # Mode-seeking (MSGAN): penalise z-distance / image-distance between batch halves.
+        if lambda_ms > 0:
+            h = z.shape[0] // 2
+            d_img = jnp.mean(jnp.abs(fake_images[:h] - fake_images[h:2 * h]), axis=(1, 2, 3))
+            d_z = jnp.mean(jnp.abs(z[:h] - z[h:2 * h]), axis=1)
+            ms = lambda_ms * jnp.mean(d_z / (d_img + 1e-5))
+            losses["ms"] = ms
+            losses["total"] = losses["total"] + ms
+        return losses["total"], ({**losses, "fake_images": fake_images}, new_vars.get("ema", g_ema_vars))
 
-    (loss, metrics), grads = jax.value_and_grad(g_loss_fn, has_aux=True)(
+    (loss, (metrics, new_ema_vars)), grads = jax.value_and_grad(g_loss_fn, has_aux=True)(
         g_state.params
     )
 
     g_state = g_state.apply_gradients(grads=grads)
+    g_state = g_state.replace(ema_vars=new_ema_vars)
 
     # Update EMA parameters
     new_ema = jax.tree_util.tree_map(
@@ -344,7 +481,7 @@ class PixelGANTrainer:
         # Training counters
         self.cur_kimg = 0
         self.cur_tick = 0
-        self.ada_p = 0.0  # ADA augmentation probability
+        self.ada_p = float(os.environ.get("PPGAN_ADA_FIXED_P", 0.0))  # ADA augmentation probability; fixed p applies from step 1
 
         # Option A: palette-indexed output state
         self._output_mode: str = self.arch.output_mode      # "rgb" | "palette_indexed"
@@ -352,6 +489,7 @@ class PixelGANTrainer:
         self._palette_temperature: float = 1.0
         self._last_palette: Optional[np.ndarray] = None     # [B, N, 3] from last batch
         self._total_steps: Optional[int] = None             # set in fit() for temp annealing
+        self._fused_trace: list = []                        # per-step metrics in fast mode
 
         # Initialize training states
         self._init_states()
@@ -394,10 +532,15 @@ class PixelGANTrainer:
         dummy_img = jnp.zeros((B, H, W, C))
 
         # Initialize generator (pass rng so noise_scale params are created)
+        _cond = self.arch.cond_type in ("class", "vector")
+        if self.arch.cond_type == "vector":
+            dummy_c = jnp.zeros((B, self.arch.cond_layout[2]), jnp.float32)
+        else:
+            dummy_c = (jnp.zeros((B, 2) if os.environ.get("PPGAN_COND2") else (B,), jnp.int32)) if _cond else None
         g_vars = self.generator.init(
             {"params": g_rng},
             dummy_z,
-            None,
+            dummy_c,
             train=True,
             rng=jax.random.PRNGKey(0),
         )
@@ -406,6 +549,7 @@ class PixelGANTrainer:
         d_vars = self.discriminator.init(
             {"params": d_rng},
             dummy_img,
+            _dc(self.generator, dummy_c) if _cond else None,
         )
 
         # Build optimizers
@@ -454,7 +598,10 @@ class PixelGANTrainer:
         If D is too good (sign > target), increase augmentation.
         If D is struggling (sign < target), decrease augmentation.
         """
-        target = self.tcfg.ada_target
+        if os.environ.get("PPGAN_ADA_FIXED_P"):
+            self.ada_p = float(os.environ["PPGAN_ADA_FIXED_P"])
+            return
+        target = float(os.environ.get("PPGAN_ADA_TARGET", self.tcfg.ada_target))
         ada_kimg = self.tcfg.ada_kimg
         ada_interval = self.tcfg.ada_interval
 
@@ -485,7 +632,11 @@ class PixelGANTrainer:
                 sample_palettes_np  = np_.tile(self._last_palette, (reps, 1, 1))[:n_samples]
                 sample_palettes_jnp = jnp.array(sample_palettes_np)
 
-            images = generate_samples(self.generator, self.g_state, z, None, gen_rng,
+            _sc = None
+            if self.arch.cond_type in ("class", "vector") and getattr(self, "_last_cond", None) is not None:
+                _lc = np.asarray(self._last_cond)
+                _sc = jnp.asarray(np.resize(_lc, (n_samples,) + _lc.shape[1:]))
+            images = generate_samples(self.generator, self.g_state, z, _sc, gen_rng,
                                        palette=sample_palettes_jnp)
 
             # Option A: palette-indexed → convert logits to uint8 RGB per sample
@@ -494,7 +645,7 @@ class PixelGANTrainer:
                 images_np_list = []
                 for i in range(n_samples):
                     pal_f  = sample_palettes_np[i]                                      # [N,3] float32
-                    pal_u8 = ((np_.clip(pal_f, -1, 1) + 1) * 127.5).astype(np_.uint8)
+                    pal_u8 = np_.round((np_.clip(pal_f, -1, 1) + 1) * 127.5).astype(np_.uint8)
                     images_np_list.append(indices_to_rgb_numpy(indices[i], pal_u8))     # [H,W,3]
                 images_np = np_.stack(images_np_list)                                   # [n,H,W,3]
             else:
@@ -561,6 +712,9 @@ class PixelGANTrainer:
                 "step": step,
                 "cur_kimg": self.cur_kimg,
                 "ada_p": self.ada_p,
+                "cond_layout": condvec.layout_json(self.arch.cond_layout),   # rebuilds a "vector" G at inference
+                # inference.py needs the palette to turn argmax indices back into colours
+                "palette": None if self._last_palette is None else self._last_palette[0],
             }
             ckpt_dir = self.output_dir / "checkpoints" / f"step_{step:06d}"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -613,7 +767,9 @@ class PixelGANTrainer:
         # Extract real images and conditioning from batch
         if tcfg.dataset_type == "seed":
             real_images = jnp.array(batch["image"])
-            condition = None
+            condition = jnp.array(batch["label"]) if (self.arch.cond_type in ("class", "vector") and "label" in batch) else None
+            if condition is not None:
+                self._last_cond = np.asarray(batch["label"])
         elif tcfg.dataset_type == "text":
             real_images = jnp.array(batch["image"])
             condition = jnp.array(batch["tokens"])
@@ -631,6 +787,9 @@ class PixelGANTrainer:
 
         # ── Option A: palette & temperature ──────────────────────────────
         tau = get_palette_temperature(step, self._total_steps or 100_000)
+        inst_sigma = float(os.environ.get("PPGAN_INST_NOISE", "0")) * max(0.0, 1.0 - step / max(1, self._total_steps or 100_000))
+        if os.environ.get("PPGAN_TAU"):
+            tau = float(os.environ["PPGAN_TAU"])
         self._palette_temperature = tau
         if "palette" in batch:
             palette = jnp.array(batch["palette"])       # [B, N, 3] float32 [-1,1]
@@ -650,6 +809,7 @@ class PixelGANTrainer:
             self.ada_p, r1_gamma_scaled, apply_r1,
             d_rng,
             palette, tau, self._output_mode,
+            inst_sigma,
         )
 
         # ── Generator update ──────────────────────────────────────────────
@@ -657,16 +817,18 @@ class PixelGANTrainer:
         z2 = jax.random.normal(z_rng2, (B, self.arch.z_dim))
         ema_beta = self._compute_ema_beta()
 
-        # Decay entropy regularisation weight to 0 over the first 15 000 steps.
+        # Decay entropy regularisation weight to 0 over the first half of the run (max 15k steps).
         # Early on it encourages crisp slot assignments; after that the GAN
         # gradient is strong enough and keeping it on drives pixels into the
         # transparent slot (blank outputs).
-        _entropy_warmup = 15_000
+        _entropy_warmup = min(15_000, max(1, (self._total_steps or 100_000) // 2))
         lambda_entropy = (
             0.05 * max(0.0, 1.0 - step / _entropy_warmup)
             if self._output_mode == "palette_indexed"
             else 0.0
         )
+        if self._output_mode == "palette_indexed" and os.environ.get("PPGAN_ENT_FLOOR"):
+            lambda_entropy = max(lambda_entropy, float(os.environ["PPGAN_ENT_FLOOR"]))
 
         self.g_state, g_metrics = train_step_g(
             self.generator, self.discriminator,
@@ -676,7 +838,10 @@ class PixelGANTrainer:
             g_rng,
             palette, tau, self._output_mode,
             lambda_entropy=lambda_entropy,
+            lambda_ms=float(os.environ.get("PPGAN_MS", "0")),
+            inst_sigma=inst_sigma,
         )
+
 
         # Update ADA every ada_interval steps
         if step % tcfg.ada_interval == 0:
@@ -693,6 +858,138 @@ class PixelGANTrainer:
             "ema_beta": ema_beta,
             "lambda_entropy": lambda_entropy,
         }
+
+    # ------------------------------------------------------------------
+    # Fast path: one jitted D+G step, data resident on device, no host sync between logs
+    # ------------------------------------------------------------------
+
+    def _host_schedule(self, step: int) -> dict:
+        """Per-step scalars exactly as train_on_batch computes them (host floats)."""
+        tau = get_palette_temperature(step, self._total_steps or 100_000)
+        inst_sigma = float(os.environ.get("PPGAN_INST_NOISE", "0")) * max(0.0, 1.0 - step / max(1, self._total_steps or 100_000))
+        if os.environ.get("PPGAN_TAU"):
+            tau = float(os.environ["PPGAN_TAU"])
+        _entropy_warmup = min(15_000, max(1, (self._total_steps or 100_000) // 2))
+        lambda_entropy = (0.05 * max(0.0, 1.0 - step / _entropy_warmup)
+                          if self._output_mode == "palette_indexed" else 0.0)
+        if self._output_mode == "palette_indexed" and os.environ.get("PPGAN_ENT_FLOOR"):
+            lambda_entropy = max(lambda_entropy, float(os.environ["PPGAN_ENT_FLOOR"]))
+        return {"tau": tau, "inst": inst_sigma, "ema_beta": self._compute_ema_beta(), "lam_ent": lambda_entropy}
+
+    def _build_step_fn(self, data: dict):
+        """One jitted D-then-G step, same updates as train_on_batch. R1 and the ADA update are
+        static (4 compiled variants), not lax.cond: XLA:CPU runs convs inside control flow ~80x slower."""
+        tcfg = self.tcfg
+        B, zdim = tcfg.batch_size, self.arch.z_dim
+        gen, disc, mode = self.generator, self.discriminator, self._output_mode
+        r1_gamma_scaled = tcfg.r1_gamma * tcfg.r1_interval
+        lambda_ms = float(os.environ.get("PPGAN_MS", "0"))
+        ada_delta = (B * tcfg.ada_interval) / (tcfg.ada_kimg * 1000)
+        ada_target = float(os.environ.get("PPGAN_ADA_TARGET", tcfg.ada_target))
+        if os.environ.get("PPGAN_ADA_FIXED_P"):
+            ada_delta = 0.0
+            self.ada_p = float(os.environ["PPGAN_ADA_FIXED_P"])
+        n_pal = self._n_palette_colors
+
+        def step_fn(apply_r1, do_ada, g_state, d_state, rng, ada_p, idx, tau, inst, ema_beta, lam_ent):
+            rng, z_rng, d_rng, g_rng = jax.random.split(rng, 4)
+            z = jax.random.normal(z_rng, (B, zdim))
+            real = data["image"][idx]
+            cond = data["label"][idx] if "label" in data else None
+            pal = data["palette"][idx] if "palette" in data else jnp.zeros((B, n_pal, 3))
+            d_state, dm = train_step_d(gen, disc, g_state, d_state, real, z, cond, ada_p, r1_gamma_scaled,
+                                       apply_r1, d_rng, pal, tau, mode, inst)
+            rng, z_rng2 = jax.random.split(rng)
+            z2 = jax.random.normal(z_rng2, (B, zdim))
+            g_state, gm = train_step_g(gen, disc, g_state, d_state, z2, cond, ada_p, ema_beta, g_rng,
+                                       pal, tau, mode, lambda_entropy=lam_ent, lambda_ms=lambda_ms, inst_sigma=inst)
+            if do_ada:
+                ada_p = jnp.clip(ada_p + jnp.sign(dm["real_sign"] - ada_target) * ada_delta, 0.0, 1.0)
+            out = {"g_loss": gm["total"], "d_loss": dm["total"], "d_real": dm["real"],
+                   "d_fake": dm["fake"], "r1": dm["r1"], "ada_p": ada_p}
+            if "pal_adh" in gm:
+                out["pal_adh"] = gm["pal_adh"]
+            return g_state, d_state, rng, ada_p, out
+
+        # _fast_outer_jit=False runs the same two compiled steps as stock (used to prove equivalence)
+        return jax.jit(step_fn, static_argnums=(0, 1)) if getattr(self, "_fast_outer_jit", True) else step_fn
+
+    def _row_order(self, dataset):
+        """Row ids per step in exactly the order infinite_loader(dataset, B) would yield them."""
+        B, n, epoch = self.tcfg.batch_size, len(dataset), 0
+        while True:
+            dataset.shuffle(42 + epoch)
+            for batch_idx in range(math.ceil(n / B)):
+                start = batch_idx * B
+                yield np.array([dataset._indices[(start + i) % n] for i in range(B)], np.int32)
+            epoch += 1
+
+    def _fit_fast(self, dataset, steps, log_every, sample_every, checkpoint_every):
+        """Same updates as fit(); per-step metrics stay on device until a log step. Plain-text log."""
+        B, tcfg = self.tcfg.batch_size, self.tcfg
+        rows = sorted(set(int(r) for r in dataset._indices))
+        decoded = {r: dataset.decode_row(r) for r in rows}
+        n_rows = max(rows) + 1
+        first = decoded[rows[0]]
+        img = np.zeros((n_rows,) + first["image"].shape, np.float32)
+        for r, d in decoded.items():
+            img[r] = d["image"]
+        data = {"image": jnp.asarray(img)}
+        pal = None
+        if "palette" in first:
+            pal = np.zeros((n_rows,) + first["palette"].shape, np.float32)
+            for r, d in decoded.items():
+                pal[r] = d["palette"]
+            data["palette"] = jnp.asarray(pal)
+        labels = getattr(dataset, "_labels", None)
+        use_cond = self.arch.cond_type in ("class", "vector") and labels is not None
+        if use_cond:
+            data["label"] = jnp.asarray(labels)
+        step_fn = self._build_step_fn(data)
+        order = self._row_order(dataset)
+        ada_p = jnp.float32(self.ada_p)
+        pending = []
+        t_start = time.time()
+        print(f"\nTraining PixelGAN for {steps:,} steps (fast path, {len(rows)} sprites on device)", flush=True)
+        for step in range(1, steps + 1):
+            idx = next(order)
+            sc = self._host_schedule(step)
+            self.g_state, self.d_state, self.rng, ada_p, m = step_fn(
+                step % tcfg.r1_interval == 0, step % tcfg.ada_interval == 0,
+                self.g_state, self.d_state, self.rng, ada_p, idx,
+                sc["tau"], sc["inst"], sc["ema_beta"], sc["lam_ent"])
+            self.cur_kimg += B / 1000.0      # as fit() does after each train_on_batch
+            pending.append(m)
+            self._palette_temperature = sc["tau"]
+            if step % log_every == 0 or step == steps:
+                trace = jax.device_get(pending)
+                pending = []
+                self._fused_trace.extend(trace)
+                last = trace[-1]
+                self.ada_p = float(last["ada_p"])
+                elapsed = time.time() - t_start
+                print(f"Step {step:6d} | kimg {self.cur_kimg:6.1f} | G {last['g_loss']:.3f} | "
+                      f"D {last['d_loss']:.3f} | R1 {max(t['r1'] for t in trace):.3f} | ADA {self.ada_p:.3f} | "
+                      + (f"PAL {np.mean([t['pal_adh'] for t in trace]):.4f} | " if "pal_adh" in last else "") +
+                      f"{step / elapsed:.2f} steps/s", flush=True)
+            if step % sample_every == 0 or step % checkpoint_every == 0:
+                self.ada_p = float(ada_p)
+                if pal is not None:
+                    self._last_palette = pal[idx]
+                if use_cond:
+                    self._last_cond = np.asarray(labels)[idx]
+                if step % sample_every == 0:
+                    self._save_samples(step)
+                if step % checkpoint_every == 0:
+                    self._save_checkpoint(step)
+        self.ada_p = float(ada_p)
+        if pal is not None:
+            self._last_palette = pal[idx]
+        if use_cond:
+            self._last_cond = np.asarray(labels)[idx]
+        print(f"\nTraining complete! {self.cur_kimg:.1f} kimg processed", flush=True)
+        self._save_checkpoint(steps)
+        self._save_samples(steps)
 
     # ------------------------------------------------------------------
     # Rich terminal UI helpers
@@ -737,6 +1034,8 @@ class PixelGANTrainer:
             steps = (self.tcfg.total_kimg * 1000) // self.tcfg.batch_size
 
         self._total_steps = steps  # used by train_on_batch for temperature annealing
+        if os.environ.get("PPGAN_FAST") == "1" and self.tcfg.dataset_type == "seed" and hasattr(dataset, "decode_row"):
+            return self._fit_fast(dataset, steps, log_every, sample_every, checkpoint_every)
         loader = infinite_loader(dataset, self.tcfg.batch_size)
         t_start = time.time()
 

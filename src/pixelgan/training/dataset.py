@@ -27,6 +27,7 @@ Example of creating a training dataset:
 from __future__ import annotations
 
 import io
+import os
 import math
 import random
 from pathlib import Path
@@ -119,6 +120,11 @@ def decode_image(
         img = img.resize((target_size, target_size), Image.NEAREST)
 
     arr = np.array(img, dtype=np.uint8)  # [H, W, channels]
+    if channels == 4 and os.environ.get("PPGAN_RGBA_BIN") == "1":
+        # binary alpha; transparent RGB = bg so D can't key on garbage under alpha 0
+        opaque = arr[..., 3] >= 128
+        arr[..., 3] = np.where(opaque, 255, 0)
+        arr[..., :3] = np.where(opaque[..., None], arr[..., :3], np.array(bg_rgb, np.uint8))
 
     if normalize:
         arr = arr.astype(np.float32) / 127.5 - 1.0  # [0,255] -> [-1, 1]
@@ -337,6 +343,25 @@ class SeedDataset(ParquetDataset):
             self.__class__.COLUMNS = ["seed", "image"]
 
         super().__init__(*args, **kwargs)
+        self._labels = None
+        self.cond_layout = ()
+        _col = __import__("os").environ.get("PPGAN_LABEL_COL")
+        if __import__("os").environ.get("PPGAN_CVEC"):
+            from . import condvec
+            import pandas as _pd
+            _df = _pd.read_parquet(_path)
+            _slots = condvec.enabled_slots()
+            _k = int(__import__("os").environ.get("PPGAN_CVEC_K", 0)) or (
+                int(_df["cluster"].max()) + 1 if "cluster" in _slots else 0)
+            self.cond_layout = condvec.make_layout(_slots, _k, condvec.drop_probs(_slots))
+            self._labels = condvec.build_matrix(_df, _slots, _k)
+        elif _col:
+            import pandas as _pd
+            self._labels = _pd.read_parquet(_path, columns=[_col])[_col].to_numpy().astype(np.int32)
+            _col2 = __import__("os").environ.get("PPGAN_LABEL_COL2")
+            if _col2:
+                _l2 = _pd.read_parquet(_path, columns=[_col2])[_col2].to_numpy().astype(np.int32)
+                self._labels = np.stack([self._labels, _l2], 1)
 
     def __getitem__(self, idx: int) -> dict:
         """
@@ -347,7 +372,10 @@ class SeedDataset(ParquetDataset):
           Only in indexed mode:
             ``palette`` [n_palette_slots, 3] float32 in [-1, 1]
         """
-        row_idx = self._indices[idx]
+        return self.decode_row(self._indices[idx])
+
+    def decode_row(self, row_idx: int) -> dict:
+        """Decode one parquet row by its row number (ignores the shuffle order)."""
         row = self._df.iloc[row_idx]
 
         if self._is_indexed:
@@ -387,6 +415,8 @@ class SeedDataset(ParquetDataset):
             "image":  np.stack(images),                  # [B, H, W, C]
             "z_seed": np.array(seeds, dtype=np.int64),   # [B]
         }
+        if getattr(self, "_labels", None) is not None:
+            batch["label"] = np.array([self._labels[self._indices[(start_idx + i) % len(self)]] for i in range(batch_size)], self._labels.dtype)
         if palettes is not None:
             batch["palette"] = np.stack(palettes)        # [B, N, 3]
         return batch

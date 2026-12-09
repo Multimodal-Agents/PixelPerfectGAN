@@ -156,6 +156,12 @@ def main():
 
     # Import JAX/Flax (triggers CUDA init — env vars must be set before this)
     import jax
+    # Persistent compile cache: a restarted run (same code, shapes, flags) skips the multi-minute JIT.
+    # PPGAN_JAX_CACHE=0 disables; point it at Drive to survive a lost Colab VM.
+    _cache = os.environ.get("PPGAN_JAX_CACHE", os.path.expanduser("~/.cache/ppgan-jax"))
+    if _cache != "0":
+        jax.config.update("jax_compilation_cache_dir", _cache)
+        jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
     print(f"\nJAX backend: {jax.default_backend()}")
     print(f"JAX devices: {jax.devices()}")
     print(f"GPU mem cap:   {mem_frac*100:.0f}% of VRAM  (use --gpu-mem-fraction to adjust)")
@@ -186,6 +192,15 @@ def main():
     # Option A: palette-indexed output mode
     cfg.arch.output_mode      = args.output_mode
     cfg.arch.n_palette_colors = args.palette_colors
+    if os.environ.get("PPGAN_COND"):
+        cfg.arch.cond_type = "class"
+        cfg.arch.num_classes = int(os.environ["PPGAN_COND"])
+    if os.environ.get("PPGAN_NOISE") == "0":
+        cfg.arch.noise_injection = False
+    if os.environ.get("PPGAN_DBASE"):
+        cfg.arch.d_base_channels = int(os.environ["PPGAN_DBASE"])
+    if os.environ.get("PPGAN_DLR"):
+        cfg.training.d_lr = float(os.environ["PPGAN_DLR"])
 
     # Load dataset
     print(f"\nLoading dataset: {args.dataset}")
@@ -203,6 +218,9 @@ def main():
         **_ds_kwargs,
     )
     print(f"  Dataset size: {len(dataset)} samples")
+    if getattr(dataset, "cond_layout", ()):
+        cfg.arch.cond_type, cfg.arch.cond_layout = "vector", dataset.cond_layout
+        print(f"  Condition:     {[(s, b - a, p) for s, a, b, p in dataset.cond_layout[0]]}, dim {dataset.cond_layout[2]}")
 
     # Create trainer — clear previous run unless resuming or --no-clear
     clear = not args.resume and not args.no_clear

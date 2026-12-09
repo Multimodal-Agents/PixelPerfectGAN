@@ -1,0 +1,12 @@
+{
+ "kept": 4954,
+ "rejected": 598,
+ "embed": "dino",
+ "k": 32,
+ "by_reason": {
+  "broken_outline": 2,
+  "coverage": 3,
+  "prompt_mismatch": 332,
+  "style_score": 261
+ }
+}

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import Optional
 import math
+import os
 import jax
 import jax.numpy as jnp
 import flax.linen as nn
@@ -68,33 +69,25 @@ def modulated_conv2d(
     Scales the convolution kernel per input channel by the style vector,
     then demodulates to maintain unit variance.
 
-    Uses vmap for clean batching in JAX.
+    Implemented as one shared-kernel conv on style-scaled inputs (identical math).
     """
     kH, kW, C_in, C_out = kernel.shape
     pad = kH // 2
 
-    def conv_single(x_i, s_i):
-        # x_i: [H, W, C_in], s_i: [C_in]
-        # Modulate: scale each input channel by style
-        kern = kernel * s_i[None, None, :, None]  # [kH, kW, C_in, C_out]
-
-        if demodulate:
-            # Demodulate: normalize each output channel to unit variance
-            denom = jnp.sqrt(
-                jnp.sum(kern ** 2, axis=(0, 1, 2), keepdims=True) + 1e-8
-            )  # [1, 1, 1, C_out]
-            kern = kern / denom
-
-        # Apply convolution (JAX conv expects [N, H, W, C] format)
-        return jax.lax.conv_general_dilated(
-            x_i[None],   # [1, H, W, C_in]
-            kern,         # [kH, kW, C_in, C_out]
-            window_strides=(1, 1),
-            padding=((pad, pad), (pad, pad)),
-            dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
-        )[0]  # [H, W, C_out]
-
-    return jax.vmap(conv_single)(x, style)  # [B, H, W, C_out]
+    # Same math as modulating the kernel per sample, reordered so one shared-kernel conv runs
+    # for the whole batch: conv(x * s, W) == conv(x, W * s), and the demod factor is per (b, out).
+    # The per-sample-kernel vmap version was 45-190x slower in fwd+bwd.
+    y = jax.lax.conv_general_dilated(
+        x * style[:, None, None, :],
+        kernel,
+        window_strides=(1, 1),
+        padding=((pad, pad), (pad, pad)),
+        dimension_numbers=('NHWC', 'HWIO', 'NHWC'),
+    )
+    if demodulate:
+        demod = jax.lax.rsqrt(jnp.einsum("hwio,bi->bo", kernel ** 2, style ** 2) + 1e-8)
+        y = y * demod[:, None, None, :]
+    return y  # [B, H, W, C_out]
 
 
 # ---------------------------------------------------------------------------
@@ -386,8 +379,9 @@ class PixelArtGenerator(nn.Module):
     base_channels: int = 256
     min_channels: int = 16
     use_noise: bool = True
-    cond_type: str = "none"  # "none", "class", "text", "image"
+    cond_type: str = "none"  # "none", "class", "text", "image", "vector"
     num_classes: int = 0
+    cond_layout: tuple = ()  # "vector" only (training/condvec.py)
     text_vocab_size: int = 1024
     text_embed_dim: int = 128
     image_cond_size: int = 32  # Input size for image encoder
@@ -400,7 +394,7 @@ class PixelArtGenerator(nn.Module):
         """Conditioning dimensionality for mapping network."""
         if self.cond_type == "none":
             return 0
-        elif self.cond_type == "class":
+        elif self.cond_type in ("class", "vector"):
             return self.w_dim  # embed to w_dim
         elif self.cond_type == "text":
             return self.text_embed_dim
@@ -448,9 +442,18 @@ class PixelArtGenerator(nn.Module):
         # Encode conditioning
         if self.cond_type == "class" and condition is not None:
             # Class label → embedding
-            c_embed = nn.Embed(
-                self.num_classes, self.w_dim, name="class_embed"
-            )(condition.astype(jnp.int32))  # [B, w_dim]
+            _c = condition.astype(jnp.int32)
+            if _c.ndim == 2:  # [B,2]: primary label + second label (PPGAN_COND2 classes), embeddings summed
+                c_embed = nn.Embed(self.num_classes, self.w_dim, name="class_embed")(_c[:, 0]) + nn.Embed(
+                    int(os.environ.get("PPGAN_COND2", "1")), self.w_dim, name="class_embed2")(_c[:, 1])
+            else:
+                c_embed = nn.Embed(
+                    self.num_classes, self.w_dim, name="class_embed"
+                )(_c)  # [B, w_dim]
+
+        elif self.cond_type == "vector" and condition is not None:
+            h = jax.nn.silu(nn.Dense(self.w_dim, name="cvec_fc1")(condition.astype(jnp.float32)))
+            c_embed = nn.Dense(self.w_dim, name="cvec_fc2")(h)  # [B, w_dim]
 
         elif self.cond_type == "text" and condition is not None:
             # Text tokens → embedding
@@ -470,6 +473,8 @@ class PixelArtGenerator(nn.Module):
                 name="image_encoder",
             )(condition, train)  # [B, z_dim]
 
+        # the condition vector defaults to a bounded W offset (cap 1); PPGAN_CLASS_CAP=0 feeds it to the mapping input
+        _cap = float(os.environ.get("PPGAN_CLASS_CAP", "1" if self.cond_type == "vector" else "0"))
         # Map Z (+ conditioning) to W space
         ws = MappingNetwork(
             z_dim=self.z_dim,
@@ -478,7 +483,11 @@ class PixelArtGenerator(nn.Module):
             num_layers=self.w_num_layers,
             num_ws=self.num_ws,
             name="mapping",
-        )(z, c_embed, truncation_psi, train)  # [B, num_ws, w_dim]
+        )(z, None if _cap else c_embed, truncation_psi, train)  # [B, num_ws, w_dim]
+        if _cap and c_embed is not None:
+            # Class as a fixed-size offset in W: its share can't grow past PPGAN_CLASS_CAP (per-dim RMS).
+            cn = c_embed * jax.lax.rsqrt(jnp.mean(c_embed ** 2, -1, keepdims = True) + 1e-8)
+            ws = ws + _cap * cn[:, None, :]
 
         # Option C: Palette conditioning — encode palette and add to all W layers
         # Always create these params when output_mode=="palette_indexed" so they
@@ -507,6 +516,11 @@ class PixelArtGenerator(nn.Module):
             name="synthesis",
         )(ws, rng, train)  # [B, H, W, ...]
 
+        # Experiment: exact left-right mirror symmetry (ZzSprite sprites are all symmetric).
+        if os.environ.get("PPGAN_MIRROR") == "1":
+            half = images[:, :, : images.shape[2] // 2]
+            images = jnp.concatenate([half, half[:, :, ::-1]], axis=2)
+
         return images
 
 
@@ -528,6 +542,7 @@ def make_generator(cfg: "PixelGANConfig") -> PixelArtGenerator:
         use_noise=arch.noise_injection,
         cond_type=arch.cond_type,
         num_classes=arch.num_classes,
+        cond_layout=arch.cond_layout,
         text_vocab_size=arch.text_vocab_size,
         text_embed_dim=arch.text_embed_dim,
         output_mode=arch.output_mode,

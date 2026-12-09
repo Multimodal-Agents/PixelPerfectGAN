@@ -16,6 +16,57 @@ The dataset pipeline includes a Python port of [**ZzSprite**](https://github.com
 
 ---
 
+## Procedural sprites: biomes and conditioning
+
+One 2.56M-parameter generator draws 32x32 plants for 24 biomes. The game passes a condition vector (biome
+temperature and humidity, tags, a palette, an auto-found shape cluster, a few scalars) and gets a sprite that fits.
+Every signal except the biome is computed from the sprites themselves, so the same recipe works on any sprite
+collection. The condition vector adds 0.99% params and no measurable step time.
+
+Real (left) vs generated from the same condition rows (right), a few of the 24 biomes:
+
+![Six biomes, real vs generated](docs/assets/procedural/biomes_examples.png)
+
+The temperature and humidity sliders on one seed, cold to hot (top: dry, bottom: wet):
+
+![Biome slider](docs/assets/procedural/biome_slider.png)
+
+The same recipe on a mixed set (creatures, items, weapons) with no labels at all, only image-derived signals.
+Real, unconditional, conditioned:
+
+![Mixed set, real vs uncond vs cond](docs/assets/procedural/mixed_examples.png)
+
+| run (45k steps, batch 128) | within-group variety (real) | group accuracy (real) |
+|---|---|---|
+| 24 biomes, conditioned | 0.150 (0.140) | biome 0.90 (0.93) |
+| mixed set, image signals only | 0.168 (0.173) | cluster 0.38 (0.46) |
+
+<details><summary>All 24 biomes</summary>
+
+![All 24 biomes, real vs generated](docs/assets/procedural/biomes_all24.png)
+
+</details>
+
+What makes it work:
+
+- **Pixel-perfect fixes**: the mapping net applied its lr twice (W ~1e-13, so G ignored z), the palette lookup is a
+  hard one-hot with a straight-through gradient, indexed data keeps transparency and outlines, ADA is palette-safe,
+  and EMA / `w_avg` actually update. Regression tests in `tests/test_pixel_perfect.py`.
+- **Speed**: `PPGAN_FAST=1` keeps data on device and runs one jitted D+G step, the modulated conv is one shared-kernel
+  conv, and JAX compiles are cached.
+- **Prep v2** (`scripts/prep.py`): bottom-anchored alignment, outline and colour-ramp clean-up, dedupe, a CLIP
+  prompt-match filter, and the auto `palette` / `scalars` / DINOv2 `cluster` columns. Works on any sprite folder.
+- **Condition vector** (`PPGAN_CVEC=palette,cluster,scalars,biome`): per-slot dropout so the game can pass any subset
+  or nothing, a bounded offset in W for G, and a projection term in D.
+- **Palette slot** (`PPGAN_PAL_ADH`, `PPGAN_PAL_SWAP`): an adherence loss plus palette swaps across rows, so a swapped
+  palette actually recolours the sprite. Full GPU run in progress.
+
+Training data is in [`datasets/`](datasets/) (Apache-2.0), rendered with FLUX.2-klein-4B and ready for the Hugging
+Face Hub. Next up: seasons and statuses, a game-side sampler (generate N, keep the best), ONNX export. See
+[PLAN-procedural-sprites.md](PLAN-procedural-sprites.md).
+
+---
+
 ## Highlights
 
 | Feature | PixelGAN | StyleGAN3 (256²) |
@@ -421,5 +472,5 @@ python scripts/train.py \
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache 2.0, see [LICENSE](LICENSE). Datasets in `datasets/` are under the same license.
 

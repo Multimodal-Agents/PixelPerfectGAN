@@ -41,14 +41,17 @@ class MappingFC(nn.Module):
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
-        # He init scaled by lr_multiplier for equalized learning rate
-        scale = 1.0 / self.lr_multiplier
-        x = nn.Dense(
-            self.features,
-            kernel_init=nn.initializers.normal(stddev=1.0 / scale),
-            bias_init=nn.initializers.zeros,
-        )(x)
-        return nn.leaky_relu(x, negative_slope=0.2) * self.lr_multiplier
+        # StyleGAN2 equalized LR: weights stored at N(0, 1/lr_mul), scaled at runtime by
+        # lr_mul/sqrt(fan_in), so activations keep unit scale while updates are lr_mul smaller.
+        fan_in = x.shape[-1]
+        kernel = self.param(
+            "kernel",
+            nn.initializers.normal(stddev=1.0 / self.lr_multiplier),
+            (fan_in, self.features),
+        )
+        bias = self.param("bias", nn.initializers.zeros, (self.features,))
+        x = x @ (kernel * (self.lr_multiplier / jnp.sqrt(fan_in))) + bias * self.lr_multiplier
+        return nn.leaky_relu(x, negative_slope=0.2) * jnp.sqrt(2.0)
 
 
 class MappingNetwork(nn.Module):
