@@ -85,95 +85,19 @@ Face Hub. Next up: seasons and statuses, a game-side sampler (generate N, keep t
 
 PixelGAN is inspired by [**StyleGAN2**](https://arxiv.org/pdf/1812.04948) (Karras et al. 2020) and draws additional design ideas from [**PixelGAN**](https://github.com/Multimodal-Agents/PixelGAN). The architecture is redesigned from the ground up for pixel art constraints.
 
-### Full pipeline
+![Architecture: mapping network, condition vector, synthesis network, and one style block](docs/assets/figures/architecture.png)
 
-```mermaid
-flowchart LR
-    subgraph Input
-        Z["Latent z ∈ ℤ\n(z_dim=256)"]
-        C["Optional conditioning\n(class / text / image)"]
-    end
+*Left: z goes through the mapping net to w; the condition vector c goes through a small MLP and is added to w as a
+bounded offset. w drives every synthesis layer. Right: one style block. Pixel shuffle replaces bilinear upsampling, so
+the generator learns pixel-exact 2×2 patterns instead of blurring.*
 
-    subgraph MappingNet["Mapping Network f  (Z → W)"]
-        PN["PixelNorm"]
-        FC1["FC + LeakyReLU\n×w_num_layers"]
-        W["w ∈ 𝒲\n(w_dim=128)"]
-        PN --> FC1 --> W
-    end
+![Training: projection discriminator, palette swap with adherence loss, and where c comes from](docs/assets/figures/training.png)
 
-    subgraph Generator["Synthesis Network g"]
-        CONST["Const 4×4×256"]
-        subgraph B1["Style Block 4→8"]
-            MOD1["ModConv 3×3"]
-            PS1["Pixel Shuffle ×2"]
-            AFF1["Affine A"]
-            NOISE1["Noise B"]
-        end
-        subgraph B2["Style Block 8→16"]
-            MOD2["ModConv 3×3"]
-            PS2["Pixel Shuffle ×2"]
-            AFF2["Affine A"]
-            NOISE2["Noise B"]
-        end
-        DOTS["… (one block per octave)"]
-        subgraph BOUT["Output Block"]
-            TOIMG["ToRGB / ToPalette"]
-        end
-        CONST --> B1 --> B2 --> DOTS --> BOUT
-    end
+*(a) D sees the same c as G through a projection term. (b) For half the rows, G gets another row's palette; D sees
+that row with its palette slot hidden, and a palette-adherence loss pulls the sprite's pixels onto the requested
+colours. (c) Every slot of c except the biome is computed from the sprite itself by prep.*
 
-    subgraph Discriminator["Discriminator D"]
-        RB1["ResBlock + ↓2"]
-        RB2["ResBlock + ↓2"]
-        RBN["…"]
-        MBSTD["MiniBatch StdDev"]
-        DOUT["Dense → logit"]
-        RB1 --> RB2 --> RBN --> MBSTD --> DOUT
-    end
-
-    Z --> PN
-    C --> FC1
-    W -->|style| AFF1
-    W -->|style| AFF2
-    BOUT -->|fake image| RB1
-    Real -->|real image| RB1
-```
-
----
-
-### Mapping network detail
-
-```mermaid
-flowchart TB
-    Z["z ~ N(0,I)"] --> PN["PixelNorm\n(feature normalisation)"]
-    C["Condition c\n(optional)"] --> CPROJ["Projection\n(class embed / CLIP / ImageEncoder)"]
-    PN --> CONCAT["concat"]
-    CPROJ --> CONCAT
-    CONCAT --> FC0["FC · LR×0.01 · LeakyReLU"]
-    FC0 --> FC1["FC · LR×0.01 · LeakyReLU"]
-    FC1 --> DOTS["⋮  (w_num_layers total)"]
-    DOTS --> W["w  (w_dim=128)\nbroadcast to each style block"]
-```
-
----
-
-### Style block (per resolution)
-
-Each synthesis block processes one spatial scale. The style vector `w` modulates the convolution kernel before demodulation — identical to StyleGAN2 §3.
-
-```mermaid
-flowchart LR
-    WIN["w (128-d)"] --> AFF["Affine A\n(Dense → C_in scales)"]
-    X["Feature map\n[B, H, W, C]"] --> MODCONV["ModConv 3×3\n+ demod\n(StyleGAN2 Eq.3)"]
-    AFF --> MODCONV
-    MODCONV --> ADD1["+"]
-    NOISE["ε ~ N(0,I)\nscaled by B"] --> ADD1
-    ADD1 --> ACT["LeakyReLU"]
-    ACT --> PS["Pixel Shuffle ×2\n(sub-pixel conv)\n[B, 2H, 2W, C/4]"]
-    PS --> OUT["Feature map\n[B, 2H, 2W, C_out]"]
-```
-
-*Pixel shuffle replaces bilinear/bicubic upsamplers — it learns a pixel-perfect upsampling pattern with no blurring artifacts, which is exactly what pixel art requires.*
+Figures are drawn with matplotlib from `docs/assets/figures/*.py`.
 
 ---
 
@@ -202,17 +126,7 @@ flowchart LR
 
 ### Discriminator
 
-```mermaid
-flowchart TB
-    IMG["Image [B, H, W, C]"]
-    IMG --> RB1["ResBlock (down) → 2C"]
-    RB1 --> RB2["ResBlock (down) → 4C"]
-    RB2 --> RBN["⋮"]
-    RBN --> FLAT["Flatten 4×4×C_max"]
-    FLAT --> MBSTD["MiniBatch StdDev\n(diversity regulariser)"]
-    MBSTD --> D1["Dense 512 · LeakyReLU"]
-    D1 --> LOGIT["Dense 1 → logit"]
-```
+FromRGB, then a downsampling ResBlock per octave down to 4×4, minibatch std, a 3×3 conv, FC, and the logit (plus the projection term when conditioned).
 
 Each ResBlock:  `Conv 3×3 → LeakyReLU → Conv 3×3 ↓2 → LeakyReLU` with a `Conv 1×1 ↓2` skip connection (outputs normalised by `1/√2`).
 
