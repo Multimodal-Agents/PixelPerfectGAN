@@ -35,6 +35,10 @@ Usage:
     python scripts/inference.py --checkpoint runs/p3-cond --cond-from data.parquet --cond-row 7
     python scripts/inference.py --checkpoint runs/p3-cond --cond-palette "#2b1d0e,#7a4a1f,#5fae3c,#f0d040" \
         --temp 1 --humid 0
+
+    # Silhouette-mask checkpoints (PPGAN_MASK=1 runs): pin the shape with a sprite PNG (alpha) or a binary PNG
+    # (luminance >= 128 is the sprite); without --mask they sample with no mask
+    python scripts/inference.py --checkpoint runs/mask --mask plant.png --cond-palette "#a0e0ff,#ffffff"
 """
 
 import sys
@@ -83,6 +87,8 @@ def parse_args():
     c.add_argument("--temp", type=float, default=None)
     c.add_argument("--humid", type=float, default=None)
     c.add_argument("--tags", default="", help="comma-separated biome tags")
+    parser.add_argument("--mask", default=None,
+                        help="silhouette PNG for mask checkpoints: alpha >= 128, or luminance >= 128 without alpha")
     return parser.parse_args()
 
 
@@ -169,6 +175,12 @@ def load_model(args):
     if layout:
         cfg.arch.cond_type, cfg.arch.cond_layout = "vector", layout
         print(f"  Condition vector: {[s for s, *_ in layout[0]]}, dim {layout[2]}")
+    syn = ckpt["g_ema_params"].get("synthesis", {}) if hasattr(ckpt["g_ema_params"], "get") else {}
+    cfg.arch.use_mask = bool(ckpt.get("use_mask", False)) or any(k.startswith("mask_") for k in syn)
+    if cfg.arch.use_mask:
+        print(f"  Silhouette mask: {'from ' + args.mask if args.mask else 'none (no-mask path)'}")
+    elif args.mask:
+        raise ValueError("--mask given but this checkpoint was trained without PPGAN_MASK=1")
     generator = make_generator(cfg)
 
     # We only need EMA params for inference
@@ -244,6 +256,14 @@ def main():
                                 temp=temp, humid=humid, tags=tags)
         return jnp.tile(jnp.asarray(v)[None], (n, 1))
 
+    def mask(n):
+        """[n, H, W, 2] [mask, present] from --mask, or None (the no-mask path)."""
+        if not (cfg.arch.use_mask and args.mask):
+            return None
+        from pixelgan.training import maskcond
+        m = maskcond.mask_from_png(Path(args.mask).read_bytes(), args.size)
+        return maskcond.with_presence(jnp.tile(jnp.asarray(m)[None], (n, 1, 1)))
+
     def _pal(n):
         return None if palette is None else jnp.tile(jnp.asarray(palette)[None], (n, 1, 1))
 
@@ -283,6 +303,7 @@ def main():
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
+            mask=mask(z.shape[0]),
         )
 
         images_np = to_uint8(images)
@@ -321,6 +342,7 @@ def main():
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
+            mask=mask(z.shape[0]),
         )
 
         images_np = to_uint8(images)
@@ -366,6 +388,7 @@ def main():
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
+            mask=mask(z_interp.shape[0]),
         )
 
         images_np = to_uint8(images)
@@ -405,6 +428,7 @@ def main():
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
+            mask=mask(z.shape[0]),
         )
 
         images_np = to_uint8(images)

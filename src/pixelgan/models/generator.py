@@ -188,6 +188,27 @@ class SynthesisBlock(nn.Module):
         return x_up  # [B, 2H, 2W, out_channels]
 
 
+def mask_area_resize(m: jnp.ndarray, res: int) -> jnp.ndarray:
+    """[B, H, W, C] -> [B, res, res, C] by mean pooling; a downsampled mask keeps fractional coverage."""
+    B, H, W, C = m.shape
+    f = H // res
+    return m.reshape(B, res, f, res, f, C).mean((2, 4)) if f > 1 else m
+
+
+class MaskModulation(nn.Module):
+    """SPADE-style: [mask, present] at this resolution -> per-pixel gamma, beta; h * (1 + gamma) + beta.
+    gamma and beta convs are zero-initialised, so a fresh model ignores the mask."""
+    hidden: int = 32
+
+    @nn.compact
+    def __call__(self, h: jnp.ndarray, m: jnp.ndarray) -> jnp.ndarray:
+        C = h.shape[-1]
+        a = nn.relu(nn.Conv(self.hidden, (3, 3), padding="SAME", name="shared")(m))
+        gamma = nn.Conv(C, (3, 3), padding="SAME", kernel_init=nn.initializers.zeros, name="gamma")(a)
+        beta = nn.Conv(C, (3, 3), padding="SAME", kernel_init=nn.initializers.zeros, name="beta")(a)
+        return h * (1.0 + gamma) + beta
+
+
 class ToRGB(nn.Module):
     """
     Convert feature maps to RGB(A) output.
@@ -245,6 +266,7 @@ class SynthesisNetwork(nn.Module):
     # --- Option A: palette-indexed output ---
     output_mode: str = "rgb"      # "rgb" or "palette_indexed"
     n_palette_colors: int = 8     # Only used when output_mode="palette_indexed"
+    use_mask: bool = False        # silhouette mask condition (training/maskcond.py)
 
     def _channels(self, res: int) -> int:
         """Channel count for a given resolution."""
@@ -262,6 +284,7 @@ class SynthesisNetwork(nn.Module):
         ws: jnp.ndarray,           # [B, num_ws, w_dim]
         rng: Optional[jax.random.KeyArray] = None,
         train: bool = True,
+        mask: Optional[jnp.ndarray] = None,  # [B, image_size, image_size, 2] = [mask, present]
     ) -> jnp.ndarray:              # [B, H, W, image_channels] OR [B, H, W, N] logits
         """
         Synthesize images from style codes.
@@ -315,6 +338,9 @@ class SynthesisNetwork(nn.Module):
                 layer_idx=i,
                 name=f"block_{res_in}to{res_out}",
             )(x, w_block, block_rngs[i], train)
+            if self.use_mask:
+                m = mask if mask is not None else jnp.zeros((B, self.image_size, self.image_size, 2), x.dtype)
+                x = MaskModulation(name=f"mask_{res_out}")(x, mask_area_resize(m, res_out))
 
         # Final ToRGB / ToPaletteLogits conversion
         # Use last style code for color
@@ -388,6 +414,7 @@ class PixelArtGenerator(nn.Module):
     # --- Option A: palette-indexed output ---
     output_mode: str = "rgb"      # "rgb" or "palette_indexed"
     n_palette_colors: int = 8     # Palette size for indexed mode
+    use_mask: bool = False        # silhouette mask condition
 
     @property
     def c_dim(self) -> int:
@@ -416,6 +443,7 @@ class PixelArtGenerator(nn.Module):
         truncation_psi: float = 1.0,
         rng: Optional[jax.random.KeyArray] = None,
         train: bool = True,
+        mask: Optional[jnp.ndarray] = None,       # [B, H, W, 2] [mask, present]; None = no mask
     ) -> jnp.ndarray:                      # [B, H, W, image_channels]
         """
         Generate pixel art images.
@@ -513,8 +541,9 @@ class PixelArtGenerator(nn.Module):
             use_noise=self.use_noise,
             output_mode=self.output_mode,
             n_palette_colors=self.n_palette_colors,
+            use_mask=self.use_mask,
             name="synthesis",
-        )(ws, rng, train)  # [B, H, W, ...]
+        )(ws, rng, train, mask)  # [B, H, W, ...]
 
         # Experiment: exact left-right mirror symmetry (ZzSprite sprites are all symmetric).
         if os.environ.get("PPGAN_MIRROR") == "1":
@@ -547,4 +576,5 @@ def make_generator(cfg: "PixelGANConfig") -> PixelArtGenerator:
         text_embed_dim=arch.text_embed_dim,
         output_mode=arch.output_mode,
         n_palette_colors=arch.n_palette_colors,
+        use_mask=arch.use_mask,
     )

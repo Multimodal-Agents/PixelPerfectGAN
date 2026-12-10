@@ -40,7 +40,7 @@ from flax.training import train_state
 from flax import traverse_util
 
 from ..models.generator import PixelArtGenerator, make_generator
-from . import condvec
+from . import condvec, maskcond
 from ..models.discriminator import PixelArtDiscriminator, make_discriminator
 from ..models.palette_head import (
     PaletteLookup, palette_lookup, get_palette_temperature,
@@ -212,6 +212,7 @@ def train_step_d(
     temperature: float,                # Softmax temperature for PaletteLookup
     output_mode: str,                  # "rgb" | "palette_indexed"  (static)
     inst_sigma: float = 0.0,           # instance noise std on D inputs (traced)
+    mask: Optional[jnp.ndarray] = None,  # [B, H, W, 1] real-batch silhouettes (use_mask runs)
 ) -> tuple[train_state.TrainState, dict]:
     """
     Discriminator training step.
@@ -221,6 +222,8 @@ def train_step_d(
     rng, noise_rng, aug_rng_real, aug_rng_fake = jax.random.split(rng, 4)
     if condition is not None and generator.cond_type == "vector":   # fold_in keeps the other rng streams unchanged
         condition = condvec.dropout(condition, generator.cond_layout, jax.random.fold_in(rng, 911))
+    mask_in = (maskcond.dropout(mask, jax.random.fold_in(rng, maskcond.FOLD))
+               if mask is not None and generator.use_mask else None)
 
     # Generate fake output (logits in palette mode, RGB in rgb mode)
     fake_output = generator.apply(
@@ -231,6 +234,7 @@ def train_step_d(
         train=True,
         rng=noise_rng,
         mutable=False,
+        mask=mask_in,
     )
     if output_mode == "palette_indexed":
         # Convert palette logits → RGB so D always receives 3-channel images
@@ -302,6 +306,7 @@ def train_step_g(
     lambda_entropy: float = 0.0,      # Slot entropy regularisation weight (decays over time)
     lambda_ms: float = 0.0,           # mode-seeking weight (static)
     inst_sigma: float = 0.0,          # instance noise std on D inputs (traced)
+    mask: Optional[jnp.ndarray] = None,  # [B, H, W, 1] real-batch silhouettes (use_mask runs)
 ) -> tuple[GANTrainState, dict]:
     """
     Generator training step.
@@ -314,6 +319,8 @@ def train_step_g(
         condition = condvec.dropout(condition, generator.cond_layout, jax.random.fold_in(rng, 911))
         condition, d_condition = palette_swap(condition, generator.cond_layout,
                                               _pal_swap_frac(), jax.random.fold_in(rng, 912))
+    mask_in = (maskcond.dropout(mask, jax.random.fold_in(rng, maskcond.FOLD))
+               if mask is not None and generator.use_mask else None)
 
     g_ema_vars = g_state.ema_vars
 
@@ -322,6 +329,9 @@ def train_step_g(
         _h = z.shape[0] // 2
         condition = condition.at[_h:2 * _h].set(condition[:_h])
         d_condition = d_condition.at[_h:2 * _h].set(d_condition[:_h])
+    if lambda_ms > 0 and mask_in is not None and os.environ.get("PPGAN_MS_SAMECOND") == "1":
+        _h = z.shape[0] // 2
+        mask_in = mask_in.at[_h:2 * _h].set(mask_in[:_h])
 
     def g_loss_fn(g_params):
         # mutable "ema" so the mapping net's w_avg (truncation centre) is actually tracked
@@ -333,6 +343,7 @@ def train_step_g(
             train=True,
             rng=noise_rng,
             mutable=["ema"],
+            mask=mask_in,
         )
         if output_mode == "palette_indexed":
             # palette_lookup is fully differentiable — gradients flow into G
@@ -369,6 +380,11 @@ def train_step_g(
         if _adh > 0 and condition is not None and generator.cond_type == "vector":
             losses["pal_adh"] = _adh * palette_adherence(fake_images[..., :3], condition, generator.cond_layout)
             losses["total"] = losses["total"] + losses["pal_adh"]
+        # Mask adherence: BCE of the soft generated foreground against the requested silhouette, rows with a mask.
+        _madh = maskcond.adh_weight()
+        if _madh > 0 and mask_in is not None:
+            losses["mask_adh"] = _madh * maskcond.adherence(fake_images, mask_in)
+            losses["total"] = losses["total"] + losses["mask_adh"]
         # Flatness: total variation between neighbouring sprite pixels (mask = not near the bg colour), weight PPGAN_TV.
         _tv = float(os.environ.get("PPGAN_TV", "0"))
         if _tv > 0:
@@ -420,6 +436,7 @@ def generate_samples(
     condition: Optional[jnp.ndarray] = None,
     rng: Optional[jax.random.KeyArray] = None,
     palette: Optional[jnp.ndarray] = None,
+    mask: Optional[jnp.ndarray] = None,
 ) -> jnp.ndarray:
     """Generate images using EMA generator parameters."""
     return generator.apply(
@@ -431,6 +448,7 @@ def generate_samples(
         rng=rng,
         truncation_psi=0.7,
         mutable=False,
+        mask=mask,
     )
 
 
@@ -636,8 +654,12 @@ class PixelGANTrainer:
             if self.arch.cond_type in ("class", "vector") and getattr(self, "_last_cond", None) is not None:
                 _lc = np.asarray(self._last_cond)
                 _sc = jnp.asarray(np.resize(_lc, (n_samples,) + _lc.shape[1:]))
+            _sm = None
+            if self.arch.use_mask and getattr(self, "_last_mask", None) is not None:
+                _lm = np.asarray(self._last_mask)
+                _sm = maskcond.with_presence(jnp.asarray(np.resize(_lm, (n_samples,) + _lm.shape[1:])))
             images = generate_samples(self.generator, self.g_state, z, _sc, gen_rng,
-                                       palette=sample_palettes_jnp)
+                                       palette=sample_palettes_jnp, mask=_sm)
 
             # Option A: palette-indexed → convert logits to uint8 RGB per sample
             if self._output_mode == "palette_indexed" and sample_palettes_np is not None:
@@ -713,6 +735,7 @@ class PixelGANTrainer:
                 "cur_kimg": self.cur_kimg,
                 "ada_p": self.ada_p,
                 "cond_layout": condvec.layout_json(self.arch.cond_layout),   # rebuilds a "vector" G at inference
+                "use_mask": bool(self.arch.use_mask),
                 # inference.py needs the palette to turn argmax indices back into colours
                 "palette": None if self._last_palette is None else self._last_palette[0],
             }
@@ -779,6 +802,11 @@ class PixelGANTrainer:
         else:
             raise ValueError(f"Unknown dataset_type: {tcfg.dataset_type!r}")
 
+        mask = None
+        if self.arch.use_mask and "mask" in batch:
+            mask = jnp.asarray(batch["mask"])
+            self._last_mask = np.asarray(batch["mask"])
+
         # Sample random latent codes
         self.rng, z_rng, d_rng, g_rng = jax.random.split(self.rng, 4)
         z = jax.random.normal(z_rng, (B, self.arch.z_dim))
@@ -810,6 +838,7 @@ class PixelGANTrainer:
             d_rng,
             palette, tau, self._output_mode,
             inst_sigma,
+            mask=mask,
         )
 
         # ── Generator update ──────────────────────────────────────────────
@@ -840,6 +869,7 @@ class PixelGANTrainer:
             lambda_entropy=lambda_entropy,
             lambda_ms=float(os.environ.get("PPGAN_MS", "0")),
             inst_sigma=inst_sigma,
+            mask=mask,
         )
 
 
@@ -897,18 +927,21 @@ class PixelGANTrainer:
             real = data["image"][idx]
             cond = data["label"][idx] if "label" in data else None
             pal = data["palette"][idx] if "palette" in data else jnp.zeros((B, n_pal, 3))
+            msk = data["mask"][idx] if "mask" in data else None
             d_state, dm = train_step_d(gen, disc, g_state, d_state, real, z, cond, ada_p, r1_gamma_scaled,
-                                       apply_r1, d_rng, pal, tau, mode, inst)
+                                       apply_r1, d_rng, pal, tau, mode, inst, mask=msk)
             rng, z_rng2 = jax.random.split(rng)
             z2 = jax.random.normal(z_rng2, (B, zdim))
             g_state, gm = train_step_g(gen, disc, g_state, d_state, z2, cond, ada_p, ema_beta, g_rng,
-                                       pal, tau, mode, lambda_entropy=lam_ent, lambda_ms=lambda_ms, inst_sigma=inst)
+                                       pal, tau, mode, lambda_entropy=lam_ent, lambda_ms=lambda_ms, inst_sigma=inst,
+                                       mask=msk)
             if do_ada:
                 ada_p = jnp.clip(ada_p + jnp.sign(dm["real_sign"] - ada_target) * ada_delta, 0.0, 1.0)
             out = {"g_loss": gm["total"], "d_loss": dm["total"], "d_real": dm["real"],
                    "d_fake": dm["fake"], "r1": dm["r1"], "ada_p": ada_p}
-            if "pal_adh" in gm:
-                out["pal_adh"] = gm["pal_adh"]
+            for k in ("pal_adh", "mask_adh"):
+                if k in gm:
+                    out[k] = gm[k]
             return g_state, d_state, rng, ada_p, out
 
         # _fast_outer_jit=False runs the same two compiled steps as stock (used to prove equivalence)
@@ -941,6 +974,12 @@ class PixelGANTrainer:
             for r, d in decoded.items():
                 pal[r] = d["palette"]
             data["palette"] = jnp.asarray(pal)
+        msk = None
+        if self.arch.use_mask and "mask" in first:
+            msk = np.zeros((n_rows,) + first["mask"].shape, np.float32)
+            for r, d in decoded.items():
+                msk[r] = d["mask"]
+            data["mask"] = jnp.asarray(msk)
         labels = getattr(dataset, "_labels", None)
         use_cond = self.arch.cond_type in ("class", "vector") and labels is not None
         if use_cond:
@@ -970,7 +1009,8 @@ class PixelGANTrainer:
                 elapsed = time.time() - t_start
                 print(f"Step {step:6d} | kimg {self.cur_kimg:6.1f} | G {last['g_loss']:.3f} | "
                       f"D {last['d_loss']:.3f} | R1 {max(t['r1'] for t in trace):.3f} | ADA {self.ada_p:.3f} | "
-                      + (f"PAL {np.mean([t['pal_adh'] for t in trace]):.4f} | " if "pal_adh" in last else "") +
+                      + (f"PAL {np.mean([t['pal_adh'] for t in trace]):.4f} | " if "pal_adh" in last else "")
+                      + (f"MASK {np.mean([t['mask_adh'] for t in trace]):.4f} | " if "mask_adh" in last else "") +
                       f"{step / elapsed:.2f} steps/s", flush=True)
             if step % sample_every == 0 or step % checkpoint_every == 0:
                 self.ada_p = float(ada_p)
@@ -978,6 +1018,8 @@ class PixelGANTrainer:
                     self._last_palette = pal[idx]
                 if use_cond:
                     self._last_cond = np.asarray(labels)[idx]
+                if msk is not None:
+                    self._last_mask = msk[idx]
                 if step % sample_every == 0:
                     self._save_samples(step)
                 if step % checkpoint_every == 0:
@@ -987,6 +1029,8 @@ class PixelGANTrainer:
             self._last_palette = pal[idx]
         if use_cond:
             self._last_cond = np.asarray(labels)[idx]
+        if msk is not None:
+            self._last_mask = msk[idx]
         print(f"\nTraining complete! {self.cur_kimg:.1f} kimg processed", flush=True)
         self._save_checkpoint(steps)
         self._save_samples(steps)

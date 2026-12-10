@@ -345,6 +345,8 @@ class SeedDataset(ParquetDataset):
         super().__init__(*args, **kwargs)
         self._labels = None
         self.cond_layout = ()
+        from . import maskcond
+        self.has_mask = maskcond.enabled()
         _col = __import__("os").environ.get("PPGAN_LABEL_COL")
         if __import__("os").environ.get("PPGAN_CVEC"):
             from . import condvec
@@ -384,23 +386,34 @@ class SeedDataset(ParquetDataset):
                 target_size=self.image_size,
                 n_palette_slots=self.n_palette_slots,
             )
-            return {
+            out = {
                 "z_seed":  int(row["seed"]),
                 "image":   image.astype(np.float32),
                 "palette": palette.astype(np.float32),
             }
+            if self.has_mask:
+                raw = np.frombuffer(bytes(row["index_map"]), dtype=np.uint8)
+                n = int(round(len(raw) ** 0.5))
+                m = Image.fromarray(((raw.reshape(n, n) != 0) * 255).astype(np.uint8))
+                m = m.resize((self.image_size, self.image_size), Image.NEAREST)
+                out["mask"] = (np.asarray(m) > 0).astype(np.float32)[..., None]
+            return out
         else:
             image = decode_image(
                 bytes(row["image"]), self.image_size, self.image_channels
             )
-            return {
+            out = {
                 "z_seed": int(row["seed"]),
                 "image":  image.astype(np.float32),
             }
+            if self.has_mask:
+                from .maskcond import mask_from_png
+                out["mask"] = mask_from_png(bytes(row["image"]), self.image_size, "bg")[..., None]
+            return out
 
     def get_batch(self, batch_size: int, start_idx: int = 0) -> dict:
         """Get a batch of samples as numpy arrays."""
-        images, seeds = [], []
+        images, seeds, masks = [], [], []
         palettes = [] if self._is_indexed else None
 
         for i in range(batch_size):
@@ -410,6 +423,8 @@ class SeedDataset(ParquetDataset):
             seeds.append(sample["z_seed"])
             if palettes is not None:
                 palettes.append(sample["palette"])
+            if "mask" in sample:
+                masks.append(sample["mask"])
 
         batch = {
             "image":  np.stack(images),                  # [B, H, W, C]
@@ -419,6 +434,8 @@ class SeedDataset(ParquetDataset):
             batch["label"] = np.array([self._labels[self._indices[(start_idx + i) % len(self)]] for i in range(batch_size)], self._labels.dtype)
         if palettes is not None:
             batch["palette"] = np.stack(palettes)        # [B, N, 3]
+        if masks:
+            batch["mask"] = np.stack(masks)              # [B, H, W, 1]
         return batch
 
 
