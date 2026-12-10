@@ -10,6 +10,9 @@ cluster) x 32 seeds, each seed conditioned on a real row of its group, and add m
   pal_dist / _shuf    mean RGB distance of generated pixels to the nearest requested palette colour, vs the same
                       against another row's palette (chance)
   group_acc / _real   nearest-centroid recovery of the requested group from real-sprite features (chance 1/G)
+With PPGAN_MASK=1 every seed is also given the silhouette of its real row (unconditional: the 256 picked rows,
+class: SEEDS rows of the label) and two more metrics are added:
+  mask_iou / _shuf    mean IoU of the generated foreground with the requested mask, vs with a random row's mask
 Waits for new checkpoints until STEP is scored.
 """
 import io
@@ -30,7 +33,7 @@ from PIL import Image
 from scipy import ndimage
 
 from pixelgan.models.generator import make_generator
-from pixelgan.training import condvec
+from pixelgan.training import condvec, maskcond
 from pixelgan.training.dataset import decode_image
 from pixelgan.utils.config import get_config
 
@@ -54,14 +57,16 @@ if VEC:
 elif not UNCOND:
     cfg.arch.cond_type = "class"
     cfg.arch.num_classes = int(os.environ["PPGAN_COND"])
+MASK = cfg.arch.use_mask
 G = make_generator(cfg)
 SEEDS = 256 if UNCOND else 32
 z = jnp.stack([jax.random.normal(jax.random.PRNGKey(1000 + s), (cfg.arch.z_dim,)) for s in range(SEEDS)])
 
 
 @jax.jit
-def gen(params, ema, c):
-    o = G.apply({"params": params, "ema": ema}, z, None if UNCOND else c, None, train = False, rng = None, truncation_psi = 1.0, mutable = False)
+def gen(params, ema, c, m = None):
+    o = G.apply({"params": params, "ema": ema}, z, None if UNCOND else c, None, train = False, rng = None, truncation_psi = 1.0, mutable = False,
+                mask = None if m is None else maskcond.with_presence(m))
     rgb = (o[..., :3] + 1.0) * 127.5
     d = jnp.sum((rgb[..., None, :] - pal) ** 2, -1).at[..., 0].set(jnp.inf)
     t = o[..., 3] < 0 if CH == 4 else jnp.sqrt(jnp.sum((rgb - 40.0) ** 2, -1)) < BG_D
@@ -108,6 +113,15 @@ def nn_dist(a, b, exclude_self=False):
     return float(d.min(1).mean())
 
 
+def masks_of(rows):
+    return np.stack([maskcond.mask_from_png(bytes(b), 32, "bg") for b in df["image"].to_numpy()[rows]])
+
+
+def iou(fg, m):
+    i, u = (fg & m).sum((1, 2)), (fg | m).sum((1, 2))
+    return float(np.mean(np.where(u > 0, i / np.maximum(u, 1), 1.0)))
+
+
 def palette_dist(rgb, mask, rows):
     """mean distance of fg pixels to the nearest colour of each row's requested palette (0-255 RGB)."""
     lay = dict((s, (a, b)) for s, a, b, _ in cfg.arch.cond_layout[0])
@@ -150,6 +164,16 @@ elif VEC:
 else:
     classes = list(df["label"].value_counts().index[:8]) if "label" in df.columns else ["all"]
     real = {c: np.stack([sil(b) for b in df[df["label"] == c]["image"]]) for c in classes}
+if MASK:  # own rng, so the draws above (and every flag-off metric) stay the same
+    mrng = np.random.default_rng(1)
+    if UNCOND:
+        mrows = {"all": pick}
+    elif VEC:
+        mrows = rows
+    else:
+        mrows = {c: mrng.choice(np.where(df["label"].to_numpy() == c)[0], SEEDS) for c in classes}
+    req_mask = {c: masks_of(mrows[c]) for c in classes}
+    shuf_mask = {c: masks_of(mrng.choice(len(df), SEEDS)) for c in classes}
 real_res = {"sep": sep([real[c].mean(0) for c in classes]) if len(classes) > 1 else 0.0, "within": float(np.mean([pairdiv(real[c]) for c in classes]))}
 if VEC:
     real_res.update(vec_real)
@@ -168,7 +192,7 @@ while True:
         ck = pickle.load(open(c / "checkpoint.pkl", "rb"))
         pk = os.environ.get("PPGAN_PARAMS_KEY", "g_ema_params")  # g_params = raw G
         params = jax.tree_util.tree_map(jnp.asarray, ck[pk]); ema = jax.tree_util.tree_map(jnp.asarray, ck["g_ema_vars"])
-        means, within, speck, cols, gen_rgb, pd_, pds = [], [], [], [], [], [], []
+        means, within, speck, cols, gen_rgb, pd_, pds, ious, ious_shuf = [], [], [], [], [], [], [], [], []
         for cl in classes:
             if UNCOND:
                 c_in = jnp.zeros((SEEDS,), jnp.int32)
@@ -176,9 +200,11 @@ while True:
                 c_in = jnp.asarray(M[rows[cl]])
             else:
                 c_in = jnp.full((SEEDS,), cl, jnp.int32)
-            idx, rgb = (np.asarray(x) for x in gen(params, ema, c_in))
+            idx, rgb = (np.asarray(x) for x in gen(params, ema, c_in, jnp.asarray(req_mask[cl]) if MASK else None))
             m = np.stack([keep_main(i > 0) for i in idx]).astype(np.float32)
             raw_m = (idx > 0)
+            if MASK:
+                ious.append(iou(raw_m, req_mask[cl] > 0)); ious_shuf.append(iou(raw_m, shuf_mask[cl] > 0))
             speck.append(float(np.mean([(r.sum() - k.sum()) / max(1, r.sum()) for r, k in zip(raw_m, m)])))
             cols.append(float(np.mean([len(np.unique(i[k > 0])) for i, k in zip(idx, m)])))
             means.append(m.mean(0)); within.append(pairdiv(m))
@@ -194,6 +220,8 @@ while True:
                         "group_chance": 1.0 / len(classes)})
             if pd_:
                 rec.update({"pal_dist": float(np.nanmean(pd_)), "pal_dist_shuf": float(np.nanmean(pds))})
+        if MASK:
+            rec.update({"mask_iou": float(np.mean(ious)), "mask_iou_shuf": float(np.mean(ious_shuf))})
         with open(out, "a") as f:
             f.write(json.dumps(rec) + "\n")
         print(json.dumps(rec), flush = True)

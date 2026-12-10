@@ -17,6 +17,7 @@ Performance targets vs StyleGAN3 (256×256 reference):
 from __future__ import annotations
 
 import copy
+import os
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -59,6 +60,7 @@ class ArchConfig:
     cond_type: str = "none"       # "none", "class", "text", "image"
     num_classes: int = 0          # For class conditioning
     cond_layout: tuple = ()       # "vector": condvec.make_layout(...) (slots, flag_start, dim)
+    use_mask: bool = False        # silhouette mask condition (PPGAN_MASK=1, set by get_config)
     text_embed_dim: int = 128     # Text embedding dimension
     text_vocab_size: int = 1024   # Simple token vocabulary size
     text_max_length: int = 64     # Max text token length
@@ -383,6 +385,7 @@ def get_config(size: int, **overrides) -> PixelGANConfig:
         raise ValueError(f"size must be one of {VALID_SIZES}, got {size}")
 
     cfg = copy.deepcopy(SIZE_PRESETS[size])  # callers mutate it; the preset must not change
+    cfg.arch.use_mask = os.environ.get("PPGAN_MASK") == "1"
 
     # Apply overrides
     for k, v in overrides.items():

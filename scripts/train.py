@@ -221,6 +221,9 @@ def main():
     if getattr(dataset, "cond_layout", ()):
         cfg.arch.cond_type, cfg.arch.cond_layout = "vector", dataset.cond_layout
         print(f"  Condition:     {[(s, b - a, p) for s, a, b, p in dataset.cond_layout[0]]}, dim {dataset.cond_layout[2]}")
+    if cfg.arch.use_mask:
+        from pixelgan.training import maskcond
+        print(f"  Mask:          silhouette (drop {maskcond.drop_prob()}, adherence {maskcond.adh_weight()})")
 
     # Create trainer — clear previous run unless resuming or --no-clear
     clear = not args.resume and not args.no_clear
