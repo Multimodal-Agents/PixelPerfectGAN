@@ -35,6 +35,8 @@ Usage:
     python scripts/inference.py --checkpoint runs/p3-cond --cond-from data.parquet --cond-row 7
     python scripts/inference.py --checkpoint runs/p3-cond --cond-palette "#2b1d0e,#7a4a1f,#5fae3c,#f0d040" \
         --temp 1 --humid 0
+    # layout slot: take the structure of a sprite PNG (alone, or over the layout of --cond-row rows)
+    python scripts/inference.py --checkpoint runs/p3-cond --cond-layout plant.png --cond-palette "#9fd8ff,#e8f8ff"
 """
 
 import sys
@@ -83,6 +85,7 @@ def parse_args():
     c.add_argument("--temp", type=float, default=None)
     c.add_argument("--humid", type=float, default=None)
     c.add_argument("--tags", default="", help="comma-separated biome tags")
+    c.add_argument("--cond-layout", default=None, help="sprite PNG whose layout slot (8x8 luminance + edges) to use")
     return parser.parse_args()
 
 
@@ -223,6 +226,12 @@ def main():
         if not layout:
             return None
         from pixelgan.training import condvec
+        lay_s = {s: (a, b, i) for i, (s, a, b, _) in enumerate(layout[0])}
+        lay_v = None
+        if args.cond_layout:
+            if "layout" not in lay_s:
+                raise ValueError("--cond-layout: this checkpoint has no layout slot")
+            lay_v = condvec.layout_from_png(open(args.cond_layout, "rb").read())
         df = None
         if args.cond_from:
             import pandas as pd
@@ -230,7 +239,11 @@ def main():
         if args.cond_row:
             m = condvec.build_matrix(df, *condvec.layout_slots_k(layout))
             rows = [int(r) for r in args.cond_row.split(",")]
-            return jnp.asarray(m[[rows[i % len(rows)] for i in range(n)]])
+            m = m[[rows[i % len(rows)] for i in range(n)]]
+            if lay_v is not None:
+                a, b, i = lay_s["layout"]
+                m[:, a:b], m[:, layout[1] + i] = lay_v, 1.0
+            return jnp.asarray(m)
         temp, humid, tags = args.temp, args.humid, [t for t in args.tags.split(",") if t]
         if args.biome:
             r = df[df["biome"] == args.biome].iloc[0]
@@ -241,7 +254,7 @@ def main():
             [int(h.strip().lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)] for h in args.cond_palette.split(",")]
         sc = None if not args.cond_scalars else [float(x) for x in args.cond_scalars.split(",")]
         v = condvec.vector_from(layout, palette=pal, cluster=args.cond_cluster, scalars=sc,
-                                temp=temp, humid=humid, tags=tags)
+                                temp=temp, humid=humid, tags=tags, layout_of=lay_v)
         return jnp.tile(jnp.asarray(v)[None], (n, 1))
 
     def _pal(n):

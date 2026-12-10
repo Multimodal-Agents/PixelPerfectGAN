@@ -246,3 +246,106 @@ def test_palette_swap_moves_palette_and_drops_it_for_d(monkeypatch):
     assert _pal_swap_frac() == 0.0                                       # swap needs the adherence loss
     monkeypatch.setenv("PPGAN_PAL_ADH", "10")
     assert _pal_swap_frac() == 0.5
+
+
+LSLOTS = SLOTS + ("layout",)
+
+
+def test_layout_feature_values():
+    im = np.zeros((32, 32, 4), np.uint8)
+    im[8:16, 16:24] = (255, 255, 255, 255)                               # white block = grid cells (2..3, 4..5)
+    f = condvec.layout_feature(im)
+    g = f[:64].reshape(8, 8)
+    assert f.shape == (65,) and f.dtype == np.float32
+    assert np.allclose(g[2:4, 4:6], 1.0) and (np.delete(g.ravel(), [20, 21, 28, 29]) == -1).all()
+    flat = np.zeros((32, 32, 4), np.uint8); flat[4:28, 4:28] = (200, 200, 200, 255)
+    chk = flat.copy(); chk[((np.add.outer(np.arange(32) // 4, np.arange(32) // 4)) % 2 == 1)] = 0
+    assert condvec.layout_feature(chk)[64] > condvec.layout_feature(flat)[64] + 0.3
+    assert condvec.layout_feature(np.zeros((32, 32, 4), np.uint8))[64] == -1
+    assert np.allclose(condvec.layout_feature(np.stack([im, flat]))[0], f)          # batched = per sprite
+    rgb = np.full((32, 32, 3), 40, np.uint8); rgb[8:16, 16:24] = 255                # opaque render on the 40-grey bg
+    assert np.allclose(condvec.layout_feature(rgb), f)
+
+
+def test_layout_slot_offsets_and_matrix_with_or_without_column():
+    lay, flag0, dim = condvec.make_layout(LSLOTS, 4, condvec.drop_probs(LSLOTS, ""))
+    assert lay[:4] == condvec.make_layout(SLOTS, 4, condvec.drop_probs(SLOTS, ""))[0]   # old slots unchanged
+    assert lay[4] == ("layout", 48, 113, 0.3) and (flag0, dim) == (113, 118)
+    df = _df()
+    m = condvec.build_matrix(df, LSLOTS, 4)
+    df2 = df.copy()
+    df2["layout"] = [condvec.layout_from_png(b).tolist() for b in df.image]
+    assert np.array_equal(m, condvec.build_matrix(df2, LSLOTS, 4))
+    assert np.array_equal(m[:, :48], condvec.build_matrix(df, SLOTS, 4)[:, :48]) and (m[:, 113:] == 1).all()
+    assert m[:, 48:112].min() == -1 and m[:, 48:112].max() > -1
+    v = condvec.vector_from((lay, flag0, dim), layout_of=np.asarray(df2.layout[0]))
+    assert np.allclose(v[48:113], m[0, 48:113]) and list(v[113:]) == [0, 0, 0, 0, 1]
+    img = np.asarray(Image.open(io.BytesIO(df.image[0])).convert("RGBA"))
+    assert np.allclose(condvec.vector_from((lay, flag0, dim), layout_of=img), v)
+
+
+def test_palette_swap_keeps_layout_for_g_and_d():
+    from pixelgan.training.trainer import palette_swap
+    lay = condvec.make_layout(LSLOTS, 4, condvec.DEFAULT_DROP)
+    df = _df(8, 4)
+    for i in range(8):                                                   # distinct layouts per row
+        im = np.zeros((32, 32, 4), np.uint8); im[i:i + 12, 4 * i % 24:4 * i % 24 + 8] = (200, 100, 50, 255)
+        b = io.BytesIO(); Image.fromarray(im, "RGBA").save(b, "PNG"); df.at[i, "image"] = b.getvalue()
+    c = jnp.asarray(condvec.build_matrix(df, LSLOTS, 4))
+    g, d = palette_swap(c, lay, 1.0, jax.random.PRNGKey(0))
+    a, b = lay[0][4][1:3]
+    assert np.array_equal(g[:, a:b], c[:, a:b]) and np.array_equal(d[:, a:b], c[:, a:b])
+    assert np.array_equal(g[:, lay[1] + 4], c[:, lay[1] + 4]) and np.array_equal(d[:, lay[1] + 4], c[:, lay[1] + 4])
+    assert bool(jnp.any(g[:, :32] != c[:, :32])) and bool(jnp.any(d[:, lay[1]] == 0))   # the swap did happen
+
+
+def test_fast_path_layout_slot_checkpoint_and_cond_layout(tmp_path, monkeypatch):
+    import subprocess
+    from pixelgan.training.dataset import load_dataset
+    from pixelgan.training.trainer import PixelGANTrainer
+    for k in ("PPGAN_LABEL_COL", "PPGAN_CVEC_K"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PPGAN_FAST", "1"); monkeypatch.setenv("PPGAN_PAL_ADH", "1"); monkeypatch.setenv("PPGAN_PAL_SWAP", "0.5")
+    monkeypatch.setenv("PPGAN_CVEC", "palette,scalars,layout")
+    path = _parquet(tmp_path)                                            # no layout column: computed from images
+    ds = load_dataset(path=path, dataset_type="seed", image_size=32, image_channels=3, split="train")
+    assert [s for s, *_ in ds.cond_layout[0]] == ["palette", "scalars", "layout"] and ds.cond_layout[2] == 104
+    cfg = _cfg("none"); cfg.arch.cond_type, cfg.arch.cond_layout = "vector", ds.cond_layout
+    run = tmp_path / "run"
+    tr = PixelGANTrainer(cfg, output_dir=str(run))
+    tr.fit(dataset=ds, steps=4, log_every=4, sample_every=100, checkpoint_every=4)
+    last = tr._fused_trace[-1]
+    assert np.isfinite(float(last["g_loss"])) and np.isfinite(float(last["d_loss"]))
+    sprite = tmp_path / "s.png"; sprite.write_bytes(pd.read_parquet(path).image[3])
+    root = os.path.join(os.path.dirname(__file__), "..")
+    env = dict(os.environ, JAX_PLATFORMS="cpu")
+    for extra in (["--cond-layout", str(sprite), "--cond-palette", "#203010,#80c040"],
+                  ["--cond-from", path, "--cond-row", "0,1", "--cond-layout", str(sprite)]):
+        r = subprocess.run([sys.executable, os.path.join(root, "scripts", "inference.py"), "--checkpoint", str(run / "checkpoints"),
+                            "--channels", "3", "--n-samples", "4", "--output", str(tmp_path / "inf")] + extra,
+                           env=env, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-2000:]
+        assert "'layout'" in r.stdout and (tmp_path / "inf" / "generated_seeds.png").exists()
+    palj = tmp_path / "pal.json"; palj.write_text("[[40, 40, 40], [200, 60, 60], [10, 10, 10], [90, 200, 60]]")
+    r = subprocess.run([sys.executable, os.path.join(root, "scripts", "variety_sweep.py"), str(run), path, str(palj), "--until", "4"],
+                       env=dict(env, PPGAN_STEPS="4"), capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+
+
+def test_cond_layout_rejected_without_slot(tmp_path, monkeypatch):
+    import subprocess
+    from pixelgan.training.dataset import load_dataset
+    from pixelgan.training.trainer import PixelGANTrainer
+    for k in ("PPGAN_LABEL_COL", "PPGAN_CVEC_K", "PPGAN_PAL_ADH", "PPGAN_PAL_SWAP"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PPGAN_FAST", "1"); monkeypatch.setenv("PPGAN_CVEC", "palette")
+    path = _parquet(tmp_path)
+    ds = load_dataset(path=path, dataset_type="seed", image_size=32, image_channels=3, split="train")
+    cfg = _cfg("none"); cfg.arch.cond_type, cfg.arch.cond_layout = "vector", ds.cond_layout
+    PixelGANTrainer(cfg, output_dir=str(tmp_path / "run")).fit(dataset=ds, steps=2, log_every=2, sample_every=100, checkpoint_every=2)
+    sprite = tmp_path / "s.png"; sprite.write_bytes(pd.read_parquet(path).image[0])
+    r = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "..", "scripts", "inference.py"),
+                        "--checkpoint", str(tmp_path / "run" / "checkpoints"), "--channels", "3", "--n-samples", "2",
+                        "--output", str(tmp_path / "inf"), "--cond-layout", str(sprite)],
+                       env=dict(os.environ, JAX_PLATFORMS="cpu"), capture_output=True, text=True)
+    assert r.returncode != 0 and "no layout slot" in r.stderr

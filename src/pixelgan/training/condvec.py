@@ -11,13 +11,13 @@ import os
 
 import numpy as np
 
-CANON = ("palette", "cluster", "scalars", "biome")
-DEFAULT_DROP = {"palette": 0.3, "cluster": 0.3, "scalars": 0.3, "biome": 0.2}
+CANON = ("palette", "cluster", "scalars", "biome", "layout")
+DEFAULT_DROP = {"palette": 0.3, "cluster": 0.3, "scalars": 0.3, "biome": 0.2, "layout": 0.3}
 TAGS = ("coastal", "volcanic", "aquatic", "underground", "fantasy", "corrupted")   # sdgen/biomes.py
 
 
 def slot_sizes(k: int) -> dict:
-    return {"palette": 32, "cluster": k, "scalars": 4, "biome": 2 + len(TAGS)}
+    return {"palette": 32, "cluster": k, "scalars": 4, "biome": 2 + len(TAGS), "layout": 65}
 
 
 def enabled_slots(spec: str | None = None) -> tuple:
@@ -55,9 +55,43 @@ def norm_scalars(x):
     return np.stack([x[..., 0] * 4 - 1, x[..., 1] / 4 - 1, x[..., 2] * 2 - 1, x[..., 3] * 2 - 1], -1)
 
 
-def vector_from(layout: tuple, palette=None, cluster=None, scalars=None, temp=None, humid=None, tags=()):
+def layout_feature(rgba):
+    """Structure without colour: [..., 32, 32, 3|4] uint8 sprite(s) -> [..., 65]. Alpha-weighted luminance L in
+    [0, 1] (transparent = 0), 4x4 mean-pooled to an 8x8 grid mapped 2L-1 (empty cell -1, white cell +1), then
+    mean Sobel magnitude m of L mapped clip(2m-1, -1, 1) (median ~0 on p3 all24, 99th pct ~1). A sprite with no
+    transparent pixel is taken as on the 40-grey background (an RGB render), pixels within 30 of it count as empty."""
+    x = np.asarray(rgba, np.float32)
+    rgb = x[..., :3]
+    if x.shape[-1] == 4:
+        a = x[..., 3] / 255.0
+    else:
+        a = np.ones(x.shape[:-1], np.float32)
+    opaque = (a >= 1.0).all((-2, -1), keepdims=True)
+    near_bg = np.sqrt(((rgb - 40.0) ** 2).sum(-1)) <= 30.0
+    a = np.where(opaque & near_bg, 0.0, a)
+    L = (rgb @ np.array([0.299, 0.587, 0.114], np.float32)) / 255.0 * a
+    lead = L.shape[:-2]
+    grid = L.reshape(*lead, 8, 4, 8, 4).mean((-3, -1)).reshape(*lead, 64) * 2 - 1
+    P = np.pad(L, [(0, 0)] * len(lead) + [(1, 1), (1, 1)])
+    c, u, d = P[..., 1:-1, :], P[..., :-2, :], P[..., 2:, :]
+    sy = u + 2 * c + d                                    # vertical smooth, then x difference
+    gx = sy[..., 2:] - sy[..., :-2]
+    sx = P[..., :-2] + 2 * P[..., 1:-1] + P[..., 2:]      # horizontal smooth, then y difference
+    gy = sx[..., 2:, :] - sx[..., :-2, :]
+    edge = np.clip(np.sqrt(gx ** 2 + gy ** 2).mean((-2, -1)) * 2 - 1, -1, 1)
+    return np.concatenate([grid, edge[..., None]], -1).astype(np.float32)
+
+
+def layout_from_png(data) -> np.ndarray:
+    """layout_feature of PNG bytes, resized to 32 nearest as the loader does."""
+    from .dataset import decode_image
+    return layout_feature(decode_image(bytes(data), 32, 4, normalize=False))
+
+
+def vector_from(layout: tuple, palette=None, cluster=None, scalars=None, temp=None, humid=None, tags=(), layout_of=None):
     """One condition row from user values. A slot with nothing given stays dropped (zeros, flag 0); all
-    slots dropped is the unconditional sample. palette: up to 8 RGB 0-255, sorted by luminance here."""
+    slots dropped is the unconditional sample. palette: up to 8 RGB 0-255, sorted by luminance here.
+    layout_of: a precomputed 65-vector or a 32x32 RGB(A) uint8 sprite."""
     lay, flag0, dim = layout
     v = np.zeros(dim, np.float32)
     for i, (s, a, b, _) in enumerate(lay):
@@ -75,6 +109,9 @@ def vector_from(layout: tuple, palette=None, cluster=None, scalars=None, temp=No
             v[a + 1] = (0.5 if humid is None else humid) * 2 - 1
             for t in tags:
                 v[a + 2 + TAGS.index(t)] = 1
+        elif s == "layout" and layout_of is not None:
+            f = np.asarray(layout_of)
+            v[a:b] = f.astype(np.float32).ravel() if f.ndim == 1 else layout_feature(f)
         else:
             continue
         v[flag0 + i] = 1
@@ -132,6 +169,14 @@ def build_matrix(df, slots: tuple, k: int) -> np.ndarray:
             for r, t in enumerate(df["tags"].fillna("")):
                 for tag in filter(None, str(t).split(",")):
                     m[r, a + 2 + TAGS.index(tag.strip())] = 1.0
+        elif s == "layout":
+            if "layout" in df.columns:
+                m[:, a:b] = np.stack(df["layout"].map(np.asarray).to_list())
+            else:                                         # older prepped sets: from the image column
+                need("image")
+                from .dataset import decode_image
+                m[:, a:b] = layout_feature(np.stack([decode_image(bytes(x), 32, 4, normalize=False)
+                                                     for x in df["image"].to_numpy()]))
         m[:, flag0 + i] = 1.0
     return m
 

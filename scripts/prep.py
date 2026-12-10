@@ -4,7 +4,7 @@
 
 IN is a folder of raw renders (flat light background, e.g. 512px FLUX) or an existing 32x32 parquet with an
 `image` PNG column. OUT is the parquet to write. Existing columns are kept (image replaced, n_colors updated) and
-palette / palette_mask / scalars / cluster are added. --clip drops sprites that don't match their prompt (CLIP, per
+palette / palette_mask / scalars / cluster / layout are added. --clip drops sprites that don't match their prompt (CLIP, per
 biome/label group; needs torch and a `prompt` column, skipped without one). Rejects go to OUT.rejects.jsonl, counts to OUT.summary.json.
 """
 from __future__ import annotations
@@ -17,6 +17,9 @@ import pandas as pd
 from PIL import Image
 from scipy import ndimage
 from scipy.fft import dctn
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+from pixelgan.training.condvec import layout_feature  # noqa: E402
 
 SIZE, FIT, BOTTOM = 32, 28, 30      # canvas, tallest content dimension, row the content's lowest row lands on
 QUANT_K = 12                        # colours kept from a raw render before the ramp snap
@@ -522,7 +525,7 @@ def run(src, out, k=32, embed="auto", worst=WORST_FRAC, dup_bits=DUP_BITS, log=p
         pf, pm = palette_feature(img)
         r = dict(row)
         r.update({"image": png(img), "n_colors": met["n_colors"], "palette": pf, "palette_mask": pm,
-                  "scalars": scalars(img), "cluster": int(c)})
+                  "scalars": scalars(img), "cluster": int(c), "layout": layout_feature(img).tolist()})
         rows.append(r)
     df = pd.DataFrame(rows)
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
