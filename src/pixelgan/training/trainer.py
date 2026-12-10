@@ -44,7 +44,7 @@ from . import condvec
 from ..models.discriminator import PixelArtDiscriminator, make_discriminator
 from ..models.palette_head import (
     PaletteLookup, palette_lookup, get_palette_temperature,
-    decode_to_indices, indices_to_rgb_numpy,
+    decode_to_indices, indices_to_rgb_numpy, shade_rank_rgb, blind_palette_colours,
 )
 from ..training.losses import (
     generator_loss, discriminator_loss,
@@ -84,9 +84,14 @@ def palette_adherence(rgb, cond, layout):
     return jnp.sum(per * on) / (jnp.sum(on) + 1e-6)
 
 
-def _pal_swap_frac():
-    """PPGAN_PAL_SWAP, only with PPGAN_PAL_ADH on: swapped rows without the adherence loss teach G to ignore the palette."""
-    return float(os.environ.get("PPGAN_PAL_SWAP", "0")) if float(os.environ.get("PPGAN_PAL_ADH", "0")) > 0 else 0.0
+LOGIT_MODES = ("palette_indexed", "shade_rank")
+
+
+def _pal_swap_frac(output_mode="rgb"):
+    """PPGAN_PAL_SWAP, only with PPGAN_PAL_ADH on: swapped rows without the adherence loss teach G to ignore the palette.
+    shade_rank needs no adherence loss (its colours are the palette by construction)."""
+    on = output_mode == "shade_rank" or float(os.environ.get("PPGAN_PAL_ADH", "0")) > 0
+    return float(os.environ.get("PPGAN_PAL_SWAP", "0")) if on else 0.0
 
 
 def palette_swap(cond, layout, frac, rng):
@@ -123,6 +128,8 @@ def _snap_st(images):
 def _dc(generator, condition):
     """One-hot class labels (or the condition vector) for the projection discriminator (None when unconditional)."""
     if condition is not None and getattr(generator, "cond_type", "none") == "vector":
+        if generator.output_mode == "shade_rank" and generator.shade_palblind:
+            condition = blind_palette_colours(condition, generator.cond_layout)
         return condition * float(os.environ.get("PPGAN_DPROJ", "1"))
     if condition is None or getattr(generator, "cond_type", "none") != "class":
         return None
@@ -219,6 +226,7 @@ def train_step_d(
     Returns updated d_state and loss metrics.
     """
     rng, noise_rng, aug_rng_real, aug_rng_fake = jax.random.split(rng, 4)
+    lookup_cond = condition   # shade_rank colours from the row's palette even where dropout hides it
     if condition is not None and generator.cond_type == "vector":   # fold_in keeps the other rng streams unchanged
         condition = condvec.dropout(condition, generator.cond_layout, jax.random.fold_in(rng, 911))
 
@@ -232,7 +240,9 @@ def train_step_d(
         rng=noise_rng,
         mutable=False,
     )
-    if output_mode == "palette_indexed":
+    if output_mode == "shade_rank":
+        fake_images = shade_rank_rgb(fake_output, lookup_cond, generator.cond_layout, temperature)[1]
+    elif output_mode == "palette_indexed":
         # Convert palette logits → RGB so D always receives 3-channel images
         if os.environ.get("PPGAN_GUMBEL") == "1":
             fake_output = fake_output + jax.random.gumbel(jax.random.fold_in(noise_rng, 7), fake_output.shape)
@@ -309,8 +319,15 @@ def train_step_g(
     Returns updated g_state (with EMA) and loss metrics.
     """
     rng, noise_rng, aug_rng = jax.random.split(rng, 3)
-    d_condition = condition
-    if condition is not None and generator.cond_type == "vector":
+    d_condition = lookup_cond = condition
+    if condition is not None and generator.cond_type == "vector" and output_mode == "shade_rank":
+        # swap before dropout: the lookup keeps each row's (swapped-in) palette, dropout only hides it from G and D
+        lookup_cond, d_full = palette_swap(condition, generator.cond_layout,
+                                           _pal_swap_frac(output_mode), jax.random.fold_in(rng, 912))
+        r = jax.random.fold_in(rng, 911)
+        condition = condvec.dropout(lookup_cond, generator.cond_layout, r)
+        d_condition = condvec.dropout(d_full, generator.cond_layout, r)
+    elif condition is not None and generator.cond_type == "vector":
         condition = condvec.dropout(condition, generator.cond_layout, jax.random.fold_in(rng, 911))
         condition, d_condition = palette_swap(condition, generator.cond_layout,
                                               _pal_swap_frac(), jax.random.fold_in(rng, 912))
@@ -322,6 +339,7 @@ def train_step_g(
         _h = z.shape[0] // 2
         condition = condition.at[_h:2 * _h].set(condition[:_h])
         d_condition = d_condition.at[_h:2 * _h].set(d_condition[:_h])
+        lookup_cond = lookup_cond.at[_h:2 * _h].set(lookup_cond[:_h])
 
     def g_loss_fn(g_params):
         # mutable "ema" so the mapping net's w_avg (truncation centre) is actually tracked
@@ -334,7 +352,9 @@ def train_step_g(
             rng=noise_rng,
             mutable=["ema"],
         )
-        if output_mode == "palette_indexed":
+        if output_mode == "shade_rank":
+            fake_output, fake_images = shade_rank_rgb(fake_output, lookup_cond, generator.cond_layout, temperature)
+        elif output_mode == "palette_indexed":
             # palette_lookup is fully differentiable — gradients flow into G
             if os.environ.get("PPGAN_GUMBEL") == "1":
                 fake_output = fake_output + jax.random.gumbel(jax.random.fold_in(noise_rng, 7), fake_output.shape)
@@ -352,12 +372,12 @@ def train_step_g(
 
         losses = compute_g_loss(
             fake_logits, fake_images,
-            palette_logits=(fake_output if output_mode == "palette_indexed" else None),
+            palette_logits=(fake_output if output_mode in LOGIT_MODES else None),
             lambda_entropy=lambda_entropy,
         )
         # Distance from each fake pixel to its nearest palette colour (RGB mode), weight PPGAN_SNAP_PEN.
         _pen = float(os.environ.get("PPGAN_SNAP_PEN", "0"))
-        if _pen > 0 and output_mode != "palette_indexed" and os.environ.get("PPGAN_PEN_PALETTE"):
+        if _pen > 0 and output_mode == "rgb" and os.environ.get("PPGAN_PEN_PALETTE"):
             import json as _json
             _pal = jnp.asarray(_json.load(open(os.environ["PPGAN_PEN_PALETTE"])), jnp.float32) / 127.5 - 1.0
             _d = jnp.min(jnp.sum((fake_images[..., :3][..., None, :] - _pal) ** 2, -1), -1)
@@ -366,7 +386,7 @@ def train_step_g(
         # Palette adherence (vector runs): squared distance of each sprite pixel to the nearest colour of the
         # requested palette, rows whose palette slot survived dropout only, weight PPGAN_PAL_ADH. Real sprites score 0.
         _adh = float(os.environ.get("PPGAN_PAL_ADH", "0"))
-        if _adh > 0 and condition is not None and generator.cond_type == "vector":
+        if _adh > 0 and condition is not None and generator.cond_type == "vector" and output_mode != "shade_rank":
             losses["pal_adh"] = _adh * palette_adherence(fake_images[..., :3], condition, generator.cond_layout)
             losses["total"] = losses["total"] + losses["pal_adh"]
         # Flatness: total variation between neighbouring sprite pixels (mask = not near the bg colour), weight PPGAN_TV.
@@ -490,6 +510,12 @@ class PixelGANTrainer:
         self._last_palette: Optional[np.ndarray] = None     # [B, N, 3] from last batch
         self._total_steps: Optional[int] = None             # set in fit() for temp annealing
         self._fused_trace: list = []                        # per-step metrics in fast mode
+        self._shade_fallback: Optional[np.ndarray] = None   # shade_rank: palette for rows with none (condvec.typical_palette)
+        if self._output_mode == "shade_rank":
+            if self.arch.cond_type != "vector" or "palette" not in [s for s, *_ in self.arch.cond_layout[0]]:
+                raise ValueError("shade_rank needs a condition vector with the palette slot (PPGAN_CVEC=palette,...)")
+            if self.arch.image_channels != 3:
+                raise ValueError("shade_rank renders RGB on the 40-grey background: use --channels 3")
 
         # Initialize training states
         self._init_states()
@@ -498,7 +524,8 @@ class PixelGANTrainer:
         print(f"  Image size:     {self.arch.image_size}×{self.arch.image_size}")
         print(f"  Output mode:    {self._output_mode}"
               + (f" ({self._n_palette_colors} colours)"
-                 if self._output_mode == "palette_indexed" else ""))
+                 if self._output_mode == "palette_indexed" else "")
+              + (f" (palette-blind G: {self.generator.shade_palblind})" if self._output_mode == "shade_rank" else ""))
         print(f"  Dataset type:   {self.tcfg.dataset_type}")
         print(f"  Output:         {self.output_dir}")
         print(f"  G params: {self._count_params(self.g_state.params):,}")
@@ -639,8 +666,12 @@ class PixelGANTrainer:
             images = generate_samples(self.generator, self.g_state, z, _sc, gen_rng,
                                        palette=sample_palettes_jnp)
 
+            if self._output_mode == "shade_rank":
+                _c = _sc if _sc is not None else jnp.zeros((n_samples, self.arch.cond_layout[2]))
+                _, rgb = shade_rank_rgb(images, _c, self.arch.cond_layout, 1.0, self._shade_fallback)
+                images_np = np_.round((np_.asarray(rgb) + 1.0) * 127.5).clip(0, 255).astype(np_.uint8)
             # Option A: palette-indexed → convert logits to uint8 RGB per sample
-            if self._output_mode == "palette_indexed" and sample_palettes_np is not None:
+            elif self._output_mode == "palette_indexed" and sample_palettes_np is not None:
                 indices = np_.array(decode_to_indices(images))  # [n_samples, H, W]
                 images_np_list = []
                 for i in range(n_samples):
@@ -715,6 +746,9 @@ class PixelGANTrainer:
                 "cond_layout": condvec.layout_json(self.arch.cond_layout),   # rebuilds a "vector" G at inference
                 # inference.py needs the palette to turn argmax indices back into colours
                 "palette": None if self._last_palette is None else self._last_palette[0],
+                "output_mode": self._output_mode,
+                "shade_fallback": self._shade_fallback,
+                "shade_palblind": bool(self.generator.shade_palblind),
             }
             ckpt_dir = self.output_dir / "checkpoints" / f"step_{step:06d}"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -824,10 +858,10 @@ class PixelGANTrainer:
         _entropy_warmup = min(15_000, max(1, (self._total_steps or 100_000) // 2))
         lambda_entropy = (
             0.05 * max(0.0, 1.0 - step / _entropy_warmup)
-            if self._output_mode == "palette_indexed"
+            if self._output_mode in LOGIT_MODES
             else 0.0
         )
-        if self._output_mode == "palette_indexed" and os.environ.get("PPGAN_ENT_FLOOR"):
+        if self._output_mode in LOGIT_MODES and os.environ.get("PPGAN_ENT_FLOOR"):
             lambda_entropy = max(lambda_entropy, float(os.environ["PPGAN_ENT_FLOOR"]))
 
         self.g_state, g_metrics = train_step_g(
@@ -871,8 +905,8 @@ class PixelGANTrainer:
             tau = float(os.environ["PPGAN_TAU"])
         _entropy_warmup = min(15_000, max(1, (self._total_steps or 100_000) // 2))
         lambda_entropy = (0.05 * max(0.0, 1.0 - step / _entropy_warmup)
-                          if self._output_mode == "palette_indexed" else 0.0)
-        if self._output_mode == "palette_indexed" and os.environ.get("PPGAN_ENT_FLOOR"):
+                          if self._output_mode in LOGIT_MODES else 0.0)
+        if self._output_mode in LOGIT_MODES and os.environ.get("PPGAN_ENT_FLOOR"):
             lambda_entropy = max(lambda_entropy, float(os.environ["PPGAN_ENT_FLOOR"]))
         return {"tau": tau, "inst": inst_sigma, "ema_beta": self._compute_ema_beta(), "lam_ent": lambda_entropy}
 
@@ -1034,6 +1068,8 @@ class PixelGANTrainer:
             steps = (self.tcfg.total_kimg * 1000) // self.tcfg.batch_size
 
         self._total_steps = steps  # used by train_on_batch for temperature annealing
+        if self._output_mode == "shade_rank" and getattr(dataset, "_labels", None) is not None:
+            self._shade_fallback = condvec.typical_palette(dataset._labels, self.arch.cond_layout)
         if os.environ.get("PPGAN_FAST") == "1" and self.tcfg.dataset_type == "seed" and hasattr(dataset, "decode_row"):
             return self._fit_fast(dataset, steps, log_every, sample_every, checkpoint_every)
         loader = infinite_loader(dataset, self.tcfg.batch_size)

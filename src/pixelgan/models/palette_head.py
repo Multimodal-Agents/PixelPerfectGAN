@@ -262,3 +262,53 @@ def get_palette_temperature(
     # Cosine decay from t_start to t_end
     cos_factor = (1 + math.cos(math.pi * progress)) / 2.0
     return t_end + (t_start - t_end) * cos_factor
+
+
+# ---------------------------------------------------------------------------
+# shade_rank: logit 0 = background, logit r = rank r of the row's own palette (condition vector)
+# ---------------------------------------------------------------------------
+
+BG = 40.0 / 127.5 - 1.0   # the grey reals are composited on (dataset.decode_image)
+SHADE_K = 8               # condvec palette slot: 8 colours + 8 mask floats
+
+
+def _pal_slot(layout):
+    lay, flag0, _ = layout
+    hit = [(a, flag0 + i) for i, (s, a, _, _) in enumerate(lay) if s == "palette"]
+    if not hit:
+        raise ValueError("shade_rank needs the palette slot in the condition vector (PPGAN_CVEC=palette,...)")
+    return hit[0]
+
+
+def blind_palette_colours(cond, layout):
+    """Zero the 24 colour floats; the mask and flag stay, so G still knows how many ranks it may use."""
+    a, _ = _pal_slot(layout)
+    return cond.at[:, a:a + 24].set(0.0)
+
+
+def shade_rank_palette(cond, layout, fallback=None):
+    """[B, K+1, 3] lookup table (bg first) and [B, K+1] keep mask from each row's palette slot.
+    Rows with the slot dropped use `fallback` (32 floats: colours then mask) when given."""
+    a, f = _pal_slot(layout)
+    pal = cond[:, a:a + 32]
+    if fallback is not None:
+        pal = jnp.where(cond[:, f:f + 1] > 0, pal, jnp.asarray(fallback, pal.dtype)[None])
+    B = cond.shape[0]
+    table = jnp.concatenate([jnp.full((B, 1, 3), BG, pal.dtype), pal[:, :24].reshape(B, SHADE_K, 3)], 1)
+    keep = jnp.concatenate([jnp.ones((B, 1), bool), pal[:, 24:32] > 0], 1)
+    return table, keep
+
+
+def mask_shade_logits(logits, keep):
+    # finite, not -inf: the entropy term multiplies p by log p
+    return jnp.where(keep[:, None, None, :], logits, -1e9)
+
+
+def shade_rank_rgb(logits, cond, layout, temperature=1.0, fallback=None):
+    """Masked logits and RGB in [-1, 1]: exact palette colours forward, softmax gradient backward."""
+    table, keep = shade_rank_palette(cond, layout, fallback)
+    logits = mask_shade_logits(logits, keep)
+    soft = jnp.einsum("bhwn,bnc->bhwc", jax.nn.softmax(logits / temperature, -1), table)
+    hard = jax.vmap(lambda t, i: t[i])(table, jnp.argmax(logits, -1))
+    # hard + (soft - soft) is bit-exact forward, unlike soft + (hard - soft)
+    return logits, hard + (soft - jax.lax.stop_gradient(soft))

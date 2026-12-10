@@ -149,7 +149,14 @@ def load_model(args):
         head = ckpt["g_ema_params"]["synthesis"].get("to_palette_logits")
     except (KeyError, TypeError, AttributeError):
         head = None
-    if head is not None:
+    shade = None
+    if "to_shade_logits" in ckpt["g_ema_params"].get("synthesis", {}):
+        cfg.arch.output_mode = "shade_rank"
+        if ckpt.get("shade_fallback") is None:
+            raise ValueError("shade_rank checkpoint has no fallback palette; re-save it with the current trainer")
+        shade = np.asarray(ckpt["shade_fallback"], np.float32)
+        print("  Output mode: shade_rank")
+    elif head is not None:
         cfg.arch.output_mode = "palette_indexed"
         cfg.arch.n_palette_colors = int(np.asarray(head["kernel"]).shape[-1])
         if ckpt.get("palette") is None:
@@ -170,6 +177,10 @@ def load_model(args):
         cfg.arch.cond_type, cfg.arch.cond_layout = "vector", layout
         print(f"  Condition vector: {[s for s, *_ in layout[0]]}, dim {layout[2]}")
     generator = make_generator(cfg)
+    if shade is not None:
+        if not layout:
+            raise ValueError("shade_rank checkpoint without a condition-vector layout")
+        generator = generator.clone(shade_palblind=bool(ckpt.get("shade_palblind", True)))
 
     # We only need EMA params for inference
     ema_params = jax.tree_util.tree_map(jnp.array, ckpt["g_ema_params"])
@@ -178,7 +189,7 @@ def load_model(args):
     kimg = ckpt.get("cur_kimg", 0)
     print(f"  Detected size: {args.size}×{args.size} | Step: {step:,} | kimg: {kimg:.1f}")
 
-    return generator, ema_params, ema_vars, cfg, palette
+    return generator, ema_params, ema_vars, cfg, palette, shade
 
 
 def save_image_grid(images_np, output_path, scale=4):
@@ -215,7 +226,7 @@ def main():
 
     print(f"JAX: {jax.default_backend()} | Devices: {jax.devices()}")
 
-    generator, ema_params, ema_vars, cfg, palette = load_model(args)
+    generator, ema_params, ema_vars, cfg, palette, shade = load_model(args)
 
     def cond(n):
         """[n, dim] condition rows for a vector checkpoint, else None."""
@@ -247,7 +258,11 @@ def main():
     def _pal(n):
         return None if palette is None else jnp.tile(jnp.asarray(palette)[None], (n, 1, 1))
 
-    def to_uint8(images):
+    def to_uint8(images, c=None):
+        if shade is not None:   # no palette given: c's palette flag is 0 and the checkpoint's fallback colours it
+            from pixelgan.models.palette_head import shade_rank_rgb
+            _, rgb = shade_rank_rgb(images, c, cfg.arch.cond_layout, 1.0, shade)
+            return np.round((np.asarray(rgb) + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
         if palette is None:
             return ((np.array(images) + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
         from pixelgan.models.palette_head import indices_to_rgb_numpy
@@ -276,16 +291,17 @@ def main():
 
         z = jnp.array(np.stack(z_list))  # [N, z_dim]
 
+        c = cond(z.shape[0])
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
-            z, cond(z.shape[0]),
+            z, c,
             palette=_pal(z.shape[0]),
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
         )
 
-        images_np = to_uint8(images)
+        images_np = to_uint8(images, c)
         save_image_grid(images_np, output / "generated_seeds.png", args.display_scale)
 
         # Also save individual images
@@ -359,16 +375,17 @@ def main():
         ts = jnp.linspace(0, 1, args.n_steps)
         z_interp = jnp.stack([slerp(za, zb, t) for t in ts])  # [N, z_dim]
 
+        c = cond(z_interp.shape[0])
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
-            z_interp, cond(z_interp.shape[0]),
+            z_interp, c,
             palette=_pal(z_interp.shape[0]),
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
         )
 
-        images_np = to_uint8(images)
+        images_np = to_uint8(images, c)
         save_image_grid(images_np, output / "interpolation.png", args.display_scale)
 
         # Also save as animated GIF
@@ -398,16 +415,17 @@ def main():
         print(f"\nGenerating {n}×{n} sample grid...")
 
         z = jax.random.normal(jax.random.PRNGKey(args.seed_a), (n, z_dim))
+        c = cond(z.shape[0])
         images = generator.apply(
             {"params": ema_params, "ema": ema_vars},
-            z, cond(z.shape[0]),
+            z, c,
             palette=_pal(z.shape[0]),
             truncation_psi=args.truncation,
             train=False,
             mutable=False,
         )
 
-        images_np = to_uint8(images)
+        images_np = to_uint8(images, c)
         save_image_grid(images_np, output / "grid.png", args.display_scale)
 
     print(f"\nDone! Output saved to: {output}")

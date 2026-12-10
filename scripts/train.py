@@ -56,12 +56,14 @@ def parse_args():
                         choices=[3, 4],
                         help="Image channels (3=RGB on neutral bg, 4=RGBA)")
     parser.add_argument("--output-mode", default="rgb",
-                        choices=["rgb", "palette_indexed"],
+                        choices=["rgb", "palette_indexed", "shade_rank"],
                         help="Generator output mode. "
                              "'rgb' = standard [-1,1] RGB output. "
                              "'palette_indexed' = G outputs N palette logits per pixel; "
                              "a differentiable PaletteLookup maps them to RGB for D. "
-                             "Requires an indexed-format dataset (run convert_to_indexed.py first).")
+                             "Requires an indexed-format dataset (run convert_to_indexed.py first). "
+                             "'shade_rank' = G outputs bg + 8 rank logits, coloured from the row's condition-vector "
+                             "palette (needs PPGAN_CVEC with palette, --channels 3); a palette swap is an exact recolour.")
     parser.add_argument("--palette-colors", type=int, default=8,
                         help="Palette size for palette_indexed mode (default: 8). "
                              "Must match the value used in convert_to_indexed.py.")

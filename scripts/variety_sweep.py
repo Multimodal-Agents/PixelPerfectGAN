@@ -2,7 +2,8 @@
 
 usage: variety_sweep.py <run_dir> <parquet> <palette.json> [--until STEP]
 env: PPGAN_COND (class runs) or PPGAN_CVEC [+ PPGAN_CVEC_K] (condition-vector runs, the same values as training),
-PPGAN_CH (3|4), PPGAN_BG_D (30), PPGAN_STEPS, PPGAN_PARAMS_KEY, PPGAN_SWEEP_OUT.
+PPGAN_CH (3|4), PPGAN_BG_D (30), PPGAN_STEPS, PPGAN_PARAMS_KEY, PPGAN_SWEEP_OUT. The output mode (rgb or shade_rank) is
+read from the run's first checkpoint, else PPGAN_OUTPUT_MODE.
 Silhouette metrics after global-palette snap + keep-largest-component (as class_grid.py): class runs score the 8
 most common labels x 32 seeds, unconditional runs 256 seeds. Vector runs score up to 10 groups (biome, else
 cluster) x 32 seeds, each seed conditioned on a real row of its group, and add memorisation and adherence:
@@ -30,6 +31,7 @@ from PIL import Image
 from scipy import ndimage
 
 from pixelgan.models.generator import make_generator
+from pixelgan.models.palette_head import shade_rank_rgb
 from pixelgan.training import condvec
 from pixelgan.training.dataset import decode_image
 from pixelgan.utils.config import get_config
@@ -40,7 +42,10 @@ CH = int(os.environ.get("PPGAN_CH", "3"))
 BG_D = float(os.environ.get("PPGAN_BG_D", "30"))
 pal = jnp.asarray(json.load(open(palj)), jnp.float32)
 cfg = get_config(32)
-cfg.arch.output_mode = "rgb"
+_first = sorted((run / "checkpoints").glob("step_*/checkpoint.pkl"))
+_ck0 = pickle.load(open(_first[0], "rb")) if _first else {}
+MODE = str(_ck0.get("output_mode", os.environ.get("PPGAN_OUTPUT_MODE", "rgb")))
+cfg.arch.output_mode = MODE
 cfg.arch.image_channels = CH
 df = pd.read_parquet(pq)
 VEC = bool(os.environ.get("PPGAN_CVEC"))
@@ -55,13 +60,17 @@ elif not UNCOND:
     cfg.arch.cond_type = "class"
     cfg.arch.num_classes = int(os.environ["PPGAN_COND"])
 G = make_generator(cfg)
+if MODE == "shade_rank":
+    G = G.clone(shade_palblind=bool(_ck0.get("shade_palblind", os.environ.get("PPGAN_SHADE_RANK_PALBLIND", "1") == "1")))
 SEEDS = 256 if UNCOND else 32
 z = jnp.stack([jax.random.normal(jax.random.PRNGKey(1000 + s), (cfg.arch.z_dim,)) for s in range(SEEDS)])
 
 
 @jax.jit
-def gen(params, ema, c):
+def gen(params, ema, c, fallback):
     o = G.apply({"params": params, "ema": ema}, z, None if UNCOND else c, None, train = False, rng = None, truncation_psi = 1.0, mutable = False)
+    if MODE == "shade_rank":
+        o = shade_rank_rgb(o, c, cfg.arch.cond_layout, 1.0, fallback)[1]
     rgb = (o[..., :3] + 1.0) * 127.5
     d = jnp.sum((rgb[..., None, :] - pal) ** 2, -1).at[..., 0].set(jnp.inf)
     t = o[..., 3] < 0 if CH == 4 else jnp.sqrt(jnp.sum((rgb - 40.0) ** 2, -1)) < BG_D
@@ -176,7 +185,8 @@ while True:
                 c_in = jnp.asarray(M[rows[cl]])
             else:
                 c_in = jnp.full((SEEDS,), cl, jnp.int32)
-            idx, rgb = (np.asarray(x) for x in gen(params, ema, c_in))
+            fb = ck.get("shade_fallback")
+            idx, rgb = (np.asarray(x) for x in gen(params, ema, c_in, None if fb is None else jnp.asarray(fb)))
             m = np.stack([keep_main(i > 0) for i in idx]).astype(np.float32)
             raw_m = (idx > 0)
             speck.append(float(np.mean([(r.sum() - k.sum()) / max(1, r.sum()) for r, k in zip(raw_m, m)])))

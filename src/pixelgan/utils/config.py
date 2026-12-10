@@ -51,7 +51,7 @@ class ArchConfig:
     d_num_layers: int = 3         # PatchGAN extra conv layers
 
     # --- Output mode ---
-    output_mode: str = "rgb"      # "rgb" | "palette_indexed"
+    output_mode: str = "rgb"      # "rgb" | "palette_indexed" | "shade_rank"
     n_palette_colors: int = 8     # Palette size for palette_indexed mode
     palette_bg_rgb: Tuple[int, int, int] = (40, 40, 40)  # Transparent → this BG
 

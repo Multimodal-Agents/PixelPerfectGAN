@@ -147,3 +147,13 @@ def dropout(cond, layout: tuple, rng):
     keep = keep.astype(cond.dtype)
     segs = [jnp.repeat(keep[:, i:i + 1], b - a, 1) for i, (_, a, b, _) in enumerate(lay)]
     return cond * jnp.concatenate(segs + [keep], 1)
+
+
+def typical_palette(m: np.ndarray, layout: tuple) -> np.ndarray:
+    """32 floats (colours, mask): among rows with the most common colour count, the one nearest the mean.
+    shade_rank colours sprites with it when the palette slot is dropped at inference."""
+    a = next(a for s, a, *_ in layout[0] if s == "palette")
+    pal = np.asarray(m, np.float32)[:, a:a + 32]
+    n = pal[:, 24:].sum(1)
+    rows = pal[n == np.bincount(n.astype(int)).argmax()]
+    return rows[np.argmin(((rows[:, :24] - rows[:, :24].mean(0)) ** 2).sum(1))].copy()

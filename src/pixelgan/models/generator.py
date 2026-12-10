@@ -30,7 +30,7 @@ import jax.numpy as jnp
 import flax.linen as nn
 
 from .mapping_network import MappingNetwork, TextEncoder, ImageEncoder
-from .palette_head import ToPaletteLogits
+from .palette_head import ToPaletteLogits, SHADE_K, blind_palette_colours
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +243,7 @@ class SynthesisNetwork(nn.Module):
     min_channels: int = 16
     use_noise: bool = True
     # --- Option A: palette-indexed output ---
-    output_mode: str = "rgb"      # "rgb" or "palette_indexed"
+    output_mode: str = "rgb"      # "rgb", "palette_indexed" or "shade_rank"
     n_palette_colors: int = 8     # Only used when output_mode="palette_indexed"
 
     def _channels(self, res: int) -> int:
@@ -328,6 +328,9 @@ class SynthesisNetwork(nn.Module):
                 w_dim=self.w_dim,
                 name="to_palette_logits",
             )(x, w_last)
+        elif self.output_mode == "shade_rank":
+            # logit 0 = background, 1..K = palette ranks; palette_head.shade_rank_rgb does the lookup
+            images = ToPaletteLogits(n_colors=SHADE_K + 1, w_dim=self.w_dim, name="to_shade_logits")(x, w_last)
         else:
             # Default: RGB output [B, H, W, image_channels]
             images = ToRGB(
@@ -386,8 +389,9 @@ class PixelArtGenerator(nn.Module):
     text_embed_dim: int = 128
     image_cond_size: int = 32  # Input size for image encoder
     # --- Option A: palette-indexed output ---
-    output_mode: str = "rgb"      # "rgb" or "palette_indexed"
+    output_mode: str = "rgb"      # "rgb", "palette_indexed" or "shade_rank"
     n_palette_colors: int = 8     # Palette size for indexed mode
+    shade_palblind: bool = True   # shade_rank: G never sees the palette colours, so a swap is an exact recolour
 
     @property
     def c_dim(self) -> int:
@@ -452,6 +456,8 @@ class PixelArtGenerator(nn.Module):
                 )(_c)  # [B, w_dim]
 
         elif self.cond_type == "vector" and condition is not None:
+            if self.output_mode == "shade_rank" and self.shade_palblind:
+                condition = blind_palette_colours(condition, self.cond_layout)
             h = jax.nn.silu(nn.Dense(self.w_dim, name="cvec_fc1")(condition.astype(jnp.float32)))
             c_embed = nn.Dense(self.w_dim, name="cvec_fc2")(h)  # [B, w_dim]
 
@@ -547,4 +553,5 @@ def make_generator(cfg: "PixelGANConfig") -> PixelArtGenerator:
         text_embed_dim=arch.text_embed_dim,
         output_mode=arch.output_mode,
         n_palette_colors=arch.n_palette_colors,
+        shade_palblind=os.environ.get("PPGAN_SHADE_RANK_PALBLIND", "1") == "1",
     )
