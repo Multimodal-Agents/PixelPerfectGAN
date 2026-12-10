@@ -6,16 +6,6 @@ Generate high-quality pixel art sprites, tiles, and icons at any retro resolutio
 
 ---
 
-## Demo — ZzSprite procedural data
-
-The dataset pipeline includes a Python port of [**ZzSprite**](https://github.com/KilledByAPixel/ZzSprite) by [Frank Force](https://github.com/KilledByAPixel), which generates endless symmetric pixel art creatures procedurally. Try the live interactable at **[killedbyapixel.github.io/ZzSprite](https://killedbyapixel.github.io/ZzSprite/)**.
-
-![ZzSprite demo — 16 sprites × 4 modes at 4× scale](docs/assets/zzsprite_demo.png)
-
-*Four rows: **colored** · **grayscale** · **silhouette** · **black stencil** — each column a different seed.*
-
----
-
 ## Procedural sprites: biomes and conditioning
 
 One 2.56M-parameter generator draws 32x32 plants for 24 biomes. The game passes a condition vector (biome
@@ -149,56 +139,36 @@ Each ResBlock:  `Conv 3×3 → LeakyReLU → Conv 3×3 ↓2 → LeakyReLU` with 
 
 ```bash
 git clone --recurse-submodules https://github.com/Multimodal-Agents/PixelPerfectGAN.git
-cd PixelGAN
+cd PixelPerfectGAN
 pip install -r requirements.txt
 ```
 
-> `--recurse-submodules` pulls [ZzSprite](https://github.com/KilledByAPixel/ZzSprite) into `vendor/ZzSprite` automatically.
-
 > Repo: https://github.com/Multimodal-Agents/PixelPerfectGAN
 
-### 2 — Generate a ZzSprite dataset
+### 2 — Get a dataset
+
+Ready-made sets live in [`datasets/`](datasets/) (`biomes-24`, `mixed-92`, `plants-40`). For your own sprites, point
+`scripts/prep.py` at a parquet of 32x32 PNGs (or a folder of renders) to get the aligned, cleaned set with the auto
+palette / scalars / cluster columns:
 
 ```bash
-# 300 colored sprites at 32×32 (includes flips → ~600 images)
-python scripts/generate_zzsprites.py --size 32 --n 300 --modes 0
-
-# All four modes at 16×16
-python scripts/generate_zzsprites.py --size 16 --n 400 --modes 0 1 2 3
-
-# Preview grid only (no parquet saved)
-python scripts/generate_zzsprites.py --size 16 --preview-only
-
-# Text-captioned format (for text→image conditioning)
-python scripts/generate_zzsprites.py --size 32 --dataset-mode text --n 400
+python scripts/prep.py my_sprites.parquet my_sprites_prep.parquet --k 32 --embed dino --clip
 ```
 
-Generated parquets land in `datasets/sprites/`. Preview sheets open at `datasets/sprites/preview_zzsprite_<size>x<size>.png`.
-
-### 3 — Train on ZzSprites
+### 3 — Train
 
 ```bash
-# Unconditional colored sprites — fastest path
-python scripts/train.py \
-    --size 32 \
-    --dataset datasets/sprites/zzsprites_seed_32x32.parquet \
-    --steps 10000 --log-every 500
+# Conditioned on biome + the auto signals (the 24-biome recipe, ~10 min on an A100)
+env PPGAN_FAST=1 PPGAN_DIFFAUG=1 PPGAN_ADA_FIXED_P=0.3 PPGAN_MS=0.1 PPGAN_MS_SAMECOND=1 PPGAN_DBASE=32 \
+    PPGAN_CVEC=palette,cluster,scalars,biome PPGAN_PAL_ADH=10 PPGAN_PAL_SWAP=0.5 \
+    python scripts/train.py --size 32 --steps 45000 --batch-size 128 --g-lr 2e-4 --d-lr 2e-4 --r1-gamma 1 \
+    --dataset datasets/biomes-24/prepped.parquet --output-mode rgb --channels 3 --output runs/biomes24
 
-# With RGBA output (real alpha transparency)
-python scripts/train.py \
-    --size 32 --channels 4 \
-    --dataset datasets/sprites/zzsprites_seed_32x32.parquet
-
-# Text-conditioned (creature captions generated automatically)
-python scripts/train.py \
-    --size 32 --dataset-type text \
-    --dataset datasets/sprites/zzsprites_text_32x32.parquet
-
-# Palette-indexed output (5-colour NES palette)
-python scripts/train.py \
-    --size 32 --output-mode palette_indexed --palette-colors 5 \
-    --dataset datasets/sprites/zzsprites_seed_32x32.parquet
+# Unconditional: drop PPGAN_CVEC / PPGAN_PAL_* (and PPGAN_MS_SAMECOND)
 ```
+
+`scripts/variety_sweep.py` scores every checkpoint (variety, group accuracy, palette adherence, memorisation) so you
+can pick the best one.
 
 ### 4 — Inference
 
@@ -222,45 +192,23 @@ PixelGAN/
 │   │   ├── palette_head.py     # Palette-indexed output head
 │   │   └── vqvae.py            # VQ-VAE for latent-space training
 │   ├── data/
-│   │   ├── zzsprite_generator.py # ZzSprite Python port (this repo)
 │   │   ├── sprite_generator.py   # Generic procedural sprites
 │   │   └── tree_generator.py     # Procedural tree dataset
 │   └── training/
 │       ├── trainer.py          # Full GAN training loop (JAX JIT)
+│       ├── condvec.py          # Condition vector layout and dropout
 │       └── losses.py           # Non-sat loss, R1, path-length reg
 ├── scripts/
 │   ├── train.py                # Training entry point
 │   ├── train_vqvae.py          # VQ-VAE pre-training
-│   ├── generate_zzsprites.py   # ZzSprite dataset generator
+│   ├── prep.py                 # Dataset prep: align, clean, auto condition columns
+│   ├── variety_sweep.py        # Score checkpoints
 │   ├── generate_trees.py       # Procedural tree dataset
 │   └── inference.py            # Generate images from checkpoint
-├── vendor/
-│   └── ZzSprite/               # ZzSprite.js submodule (Frank Force)
-├── docs/assets/
-│   └── zzsprite_demo.png       # Demo sprite sheet
+├── datasets/                   # biomes-24, mixed-92, plants-40 (Apache-2.0)
+├── docs/assets/                # README images
 └── requirements.txt
 ```
-
----
-
-## ZzSprite integration
-
-`src/pixelgan/data/zzsprite_generator.py` is a faithful Python port of [ZzSprite.js](https://github.com/KilledByAPixel/ZzSprite) by Frank Force. The XOR-shift PRNG, colour calculations, and sprite geometry are verified to match the JavaScript source exactly.
-
-```python
-from pixelgan.data.zzsprite_generator import ZzSpriteGenerator, MODE_COLORED
-
-gen = ZzSpriteGenerator()
-
-# Single sprite as PIL RGBA Image
-img = gen.generate(seed=42, size=16, mode=MODE_COLORED)
-img.save("my_sprite.png")
-
-# Training batch (returns list of {"image_bytes", "seed", "caption"} dicts)
-batch = gen.generate_batch(n=200, size=32, base_seed=0)
-```
-
-The original JavaScript interactive demo lives at **[killedbyapixel.github.io/ZzSprite](https://killedbyapixel.github.io/ZzSprite/)** — great for exploring seeds before training.
 
 ---
 
@@ -325,62 +273,12 @@ If you use this project please cite:
 }
 ```
 
-**ZzSprite** — procedural sprite generator used for dataset creation:
-```bibtex
-@misc{zzsprite,
-  title  = {{ZzSprite}: Procedural Pixel Art Sprite Generator},
-  author = {Frank Force},
-  url    = {https://github.com/KilledByAPixel/ZzSprite},
-  note   = {Interactive demo: \url{https://killedbyapixel.github.io/ZzSprite/}}
-}
-```
-
 ---
 
 ## Trained models
 
 See [models/MODELS.md](models/MODELS.md) for the full model catalog.
 Checkpoint files are attached to [GitHub Releases](https://github.com/Multimodal-Agents/PixelPerfectGAN/releases).
-
-### space-monsters-1 *(training)*
-
-Unconditional pixel art creature generator trained on ZzSprite procedural data — all 4 colour modes.
-
-| | |
-|---|---|
-| Dataset | ZzSprite 32×32 (600 sprites · 4 modes · seed + text) |
-| G / D params | 2.53M / 9.06M |
-| Size | 32×32 RGB |
-| Batch | 32 |
-| G LR / D LR | 2e-4 / 2e-4 |
-| R1 γ | 10.0 |
-
-**Smoke test results (500 steps — 16 kimg):**
-
-| Metric | Value |
-|---|---|
-| G loss | 4.2965 |
-| D loss | 0.0984 |
-| ADA p | 0.029 |
-| Training speed | 0.037 kimg/s |
-| JIT compile (first run) | ~4 min 28 s |
-| Train wall time (500 steps) | ~2 min 33 s |
-
-> Smoke test confirmed model builds, data loads, and JAX/GPU pipeline is solid.
-> Full 10 000-step run (~90 min) is the next step.
-
-Full training command:
-```bash
-python scripts/train.py \
-    --size 32 \
-    --dataset datasets/sprites/sprites_zzsprite_32x32.parquet \
-    --output runs/space-monsters-1 \
-    --steps 10000 \
-    --log-every 200 \
-    --sample-every 500 \
-    --checkpoint-every 2000 \
-    --no-prealloc
-```
 
 ---
 
