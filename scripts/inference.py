@@ -85,7 +85,7 @@ def parse_args():
     c.add_argument("--temp", type=float, default=None)
     c.add_argument("--humid", type=float, default=None)
     c.add_argument("--tags", default="", help="comma-separated biome tags")
-    c.add_argument("--cond-layout", default=None, help="sprite PNG whose layout slot (8x8 luminance + edges) to use")
+    c.add_argument("--cond-layout", default=None, help="sprite PNG whose layout slot (8x8 coverage + relative shading, edges) to use")
     return parser.parse_args()
 
 

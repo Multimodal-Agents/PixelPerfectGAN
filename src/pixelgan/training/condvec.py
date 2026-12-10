@@ -56,29 +56,32 @@ def norm_scalars(x):
 
 
 def layout_feature(rgba):
-    """Structure without colour: [..., 32, 32, 3|4] uint8 sprite(s) -> [..., 65]. Alpha-weighted luminance L in
-    [0, 1] (transparent = 0), 4x4 mean-pooled to an 8x8 grid mapped 2L-1 (empty cell -1, white cell +1), then
-    mean Sobel magnitude m of L mapped clip(2m-1, -1, 1) (median ~0 on p3 all24, 99th pct ~1). A sprite with no
-    transparent pixel is taken as on the 40-grey background (an RGB render), pixels within 30 of it count as empty."""
+    """Structure without colour: [..., 32, 32, 3|4] uint8 sprite(s) -> [..., 65]. Per pixel p = alpha * (1 + rel),
+    rel = luminance rescaled to this sprite's own foreground min..max (0.5 when flat), so a recolour that keeps the
+    shade order (affine in luminance) gives the same vector. Grid: 4x4 mean of p minus 1 per 8x8 cell (empty -1,
+    full darkest 0, full lightest +1). Edge: mean Sobel magnitude m of p (alpha edges count, so outlines do), mapped
+    clip((m - 1.45) / 0.65, -1, 1) (p3 all24: median ~0, 1st/99th pct -0.7/0.95). A sprite with no transparent pixel
+    is taken as on the 40-grey background (an RGB render): pixels within 30 of it count as empty."""
     x = np.asarray(rgba, np.float32)
     rgb = x[..., :3]
-    if x.shape[-1] == 4:
-        a = x[..., 3] / 255.0
-    else:
-        a = np.ones(x.shape[:-1], np.float32)
+    a = x[..., 3] / 255.0 if x.shape[-1] == 4 else np.ones(x.shape[:-1], np.float32)
     opaque = (a >= 1.0).all((-2, -1), keepdims=True)
-    near_bg = np.sqrt(((rgb - 40.0) ** 2).sum(-1)) <= 30.0
-    a = np.where(opaque & near_bg, 0.0, a)
-    L = (rgb @ np.array([0.299, 0.587, 0.114], np.float32)) / 255.0 * a
-    lead = L.shape[:-2]
-    grid = L.reshape(*lead, 8, 4, 8, 4).mean((-3, -1)).reshape(*lead, 64) * 2 - 1
-    P = np.pad(L, [(0, 0)] * len(lead) + [(1, 1), (1, 1)])
-    c, u, d = P[..., 1:-1, :], P[..., :-2, :], P[..., 2:, :]
-    sy = u + 2 * c + d                                    # vertical smooth, then x difference
+    a = np.where(opaque & (np.sqrt(((rgb - 40.0) ** 2).sum(-1)) <= 30.0), 0.0, a)
+    L = (rgb @ np.array([0.299, 0.587, 0.114], np.float32)) / 255.0
+    fg = a > 0
+    lo = np.where(fg, L, np.inf).min((-2, -1), keepdims=True)
+    hi = np.where(fg, L, -np.inf).max((-2, -1), keepdims=True)
+    span = hi - lo
+    rel = np.where(span > 1e-6, (L - lo) / np.where(span > 1e-6, span, 1.0), 0.5)
+    p = a * (1 + rel)
+    lead = p.shape[:-2]
+    grid = p.reshape(*lead, 8, 4, 8, 4).mean((-3, -1)).reshape(*lead, 64) - 1
+    P = np.pad(p, [(0, 0)] * len(lead) + [(1, 1), (1, 1)])
+    sy = P[..., :-2, :] + 2 * P[..., 1:-1, :] + P[..., 2:, :]     # vertical smooth, then x difference
     gx = sy[..., 2:] - sy[..., :-2]
-    sx = P[..., :-2] + 2 * P[..., 1:-1] + P[..., 2:]      # horizontal smooth, then y difference
+    sx = P[..., :-2] + 2 * P[..., 1:-1] + P[..., 2:]              # horizontal smooth, then y difference
     gy = sx[..., 2:, :] - sx[..., :-2, :]
-    edge = np.clip(np.sqrt(gx ** 2 + gy ** 2).mean((-2, -1)) * 2 - 1, -1, 1)
+    edge = np.clip((np.sqrt(gx ** 2 + gy ** 2).mean((-2, -1)) - 1.45) / 0.65, -1, 1)
     return np.concatenate([grid, edge[..., None]], -1).astype(np.float32)
 
 

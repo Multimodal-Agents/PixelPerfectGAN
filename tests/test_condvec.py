@@ -253,11 +253,16 @@ LSLOTS = SLOTS + ("layout",)
 
 def test_layout_feature_values():
     im = np.zeros((32, 32, 4), np.uint8)
-    im[8:16, 16:24] = (255, 255, 255, 255)                               # white block = grid cells (2..3, 4..5)
+    im[8:16, 16:24] = (255, 255, 255, 255)                               # flat block = grid cells (2..3, 4..5)
     f = condvec.layout_feature(im)
     g = f[:64].reshape(8, 8)
     assert f.shape == (65,) and f.dtype == np.float32
-    assert np.allclose(g[2:4, 4:6], 1.0) and (np.delete(g.ravel(), [20, 21, 28, 29]) == -1).all()
+    assert np.allclose(g[2:4, 4:6], 0.5) and (np.delete(g.ravel(), [20, 21, 28, 29]) == -1).all()   # flat = mid shade
+    sh = im.copy(); sh[8:16, 16:20, :3] = 30                             # left half darkest, right half lightest
+    gs = condvec.layout_feature(sh)[:64].reshape(8, 8)
+    assert np.allclose(gs[2:4, 4], 0.0) and np.allclose(gs[2:4, 5], 1.0)
+    half = np.zeros((32, 32, 4), np.uint8); half[8:10, 16:20] = (255, 255, 255, 255)   # half a cell covered
+    assert np.isclose(condvec.layout_feature(half)[20], -0.25)
     flat = np.zeros((32, 32, 4), np.uint8); flat[4:28, 4:28] = (200, 200, 200, 255)
     chk = flat.copy(); chk[((np.add.outer(np.arange(32) // 4, np.arange(32) // 4)) % 2 == 1)] = 0
     assert condvec.layout_feature(chk)[64] > condvec.layout_feature(flat)[64] + 0.3
@@ -265,6 +270,22 @@ def test_layout_feature_values():
     assert np.allclose(condvec.layout_feature(np.stack([im, flat]))[0], f)          # batched = per sprite
     rgb = np.full((32, 32, 3), 40, np.uint8); rgb[8:16, 16:24] = 255                # opaque render on the 40-grey bg
     assert np.allclose(condvec.layout_feature(rgb), f)
+
+
+def test_layout_feature_ignores_a_shade_preserving_recolour():
+    rng = np.random.default_rng(1)
+    im = np.zeros((32, 32, 4), np.uint8)
+    im[4:30, 8:24, :3] = rng.integers(0, 64, (26, 16, 3)) * 2           # even, so the recolour below is exact
+    im[4:30, 8:24, 3] = 255
+    im[4:30, 8, :3] = 20                                                 # dark outline column
+    bright = im.copy()
+    bright[..., :3] = im[..., :3] // 2 + 128                             # affine in luminance, shade order kept
+    f, fb = condvec.layout_feature(im), condvec.layout_feature(bright)
+    assert np.abs(f - fb).max() < 1e-6
+    inv = im.copy(); inv[4:30, 8:24, :3] = 255 - im[4:30, 8:24, :3]
+    assert np.abs(f[:64] - condvec.layout_feature(inv)[:64]).max() > 0.1   # inverted shading differs
+    out = np.zeros((32, 32, 4), np.uint8); out[4:30, 8:24] = (20, 20, 20, 255)
+    assert condvec.layout_feature(out)[64] > -1                          # an all-outline sprite still has edges
 
 
 def test_layout_slot_offsets_and_matrix_with_or_without_column():
