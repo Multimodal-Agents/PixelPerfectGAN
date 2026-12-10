@@ -295,3 +295,16 @@ def test_thin_parts_not_checked():
     im[10:20, 14, :] = (90, 200, 60, 255)                # 1px green stem, no outline
     checked, ok = prep.outline_ok(im, prep.boundary(im[..., 3] > 0), im[..., 3] > 0)
     assert not checked[10:19, 14].any()
+
+
+def test_run_adds_layout_column(tmp_path):
+    from pixelgan.training import condvec
+    src, out = str(tmp_path / "in.parquet"), str(tmp_path / "out.parquet")
+    _write_parquet(src, [_box_sprite(20, 10), _box_sprite(18, 14, fill=(60, 60, 200))])
+    df, _, _ = prep.run(src, out, k=2, embed="pixel", worst=0)
+    df = pd.read_parquet(out)
+    assert all(len(v) == 65 for v in df.layout)
+    for b, v in zip(df.image, df.layout):
+        assert np.allclose(condvec.layout_from_png(b), v)
+    assert np.array_equal(condvec.build_matrix(df, ("layout",), 0),
+                          condvec.build_matrix(df.drop(columns=["layout"]), ("layout",), 0))
