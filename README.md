@@ -73,7 +73,7 @@ Face Hub. Next up: seasons and statuses, a game-side sampler (generate N, keep t
 
 ## Architecture
 
-PixelGAN is inspired by [**StyleGAN2**](https://arxiv.org/pdf/1812.04948) (Karras et al. 2020) and draws additional design ideas from [**PixelGAN**](https://github.com/Multimodal-Agents/PixelGAN). The architecture is redesigned from the ground up for pixel art constraints.
+PixelPerfectGAN is a from-scratch JAX/Flax implementation built on research from [**StyleGAN2**](https://arxiv.org/abs/1912.04958), [**StyleGAN3**](https://arxiv.org/abs/2106.12423), [**GigaGAN**](https://arxiv.org/abs/2303.05511) and [**CycleGAN**](https://arxiv.org/abs/1703.10593), whose PyTorch codebases we studied while designing it, plus design ideas from [**PixelGAN**](https://github.com/Multimodal-Agents/PixelGAN). The architecture is redesigned for pixel art constraints. Full citations are [below](#citations).
 
 ![Architecture: mapping network, condition vector, synthesis network, and one style block](docs/assets/figures/architecture.png)
 
@@ -237,11 +237,11 @@ If you use this project please cite:
                and Lehtinen, Jaakko and Aila, Timo},
   booktitle = {Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
   year      = {2020},
-  url       = {https://arxiv.org/pdf/1812.04948}
+  url       = {https://arxiv.org/abs/1912.04958}
 }
 ```
 
-**StyleGAN3** — alias-free generator design, adapted for pixel shuffle upsampling:
+**StyleGAN3** — alias-free generator design; studied for the upsampling path, where we use pixel shuffle instead:
 ```bibtex
 @inproceedings{karras2021alias,
   title     = {Alias-Free Generative Adversarial Networks},
@@ -250,6 +250,70 @@ If you use this project please cite:
   booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
   year      = {2021},
   url       = {https://github.com/NVlabs/stylegan3}
+}
+```
+
+**GigaGAN** — scaling GANs for text-to-image; studied for conditioning and generator design:
+```bibtex
+@inproceedings{kang2023gigagan,
+  title     = {Scaling up {GANs} for Text-to-Image Synthesis},
+  author    = {Kang, Minguk and Zhu, Jun-Yan and Zhang, Richard and Park, Jaesik
+               and Shechtman, Eli and Paris, Sylvain and Park, Taesung},
+  booktitle = {Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+  year      = {2023},
+  url       = {https://arxiv.org/abs/2303.05511}
+}
+```
+
+**CycleGAN** — unpaired image-to-image translation; studied for the training setup:
+```bibtex
+@inproceedings{zhu2017cyclegan,
+  title     = {Unpaired Image-to-Image Translation using Cycle-Consistent Adversarial Networks},
+  author    = {Zhu, Jun-Yan and Park, Taesung and Isola, Phillip and Efros, Alexei A.},
+  booktitle = {Proceedings of the IEEE International Conference on Computer Vision (ICCV)},
+  year      = {2017},
+  url       = {https://arxiv.org/abs/1703.10593}
+}
+```
+
+**Methods used in training and data prep:**
+```bibtex
+@inproceedings{karras2020ada,
+  title = {Training Generative Adversarial Networks with Limited Data},
+  author = {Karras, Tero and Aittala, Miikka and Hellsten, Janne and Laine, Samuli and Lehtinen, Jaakko and Aila, Timo},
+  booktitle = {NeurIPS}, year = {2020}, url = {https://arxiv.org/abs/2006.06676}
+}
+@inproceedings{zhao2020diffaugment,
+  title = {Differentiable Augmentation for Data-Efficient {GAN} Training},
+  author = {Zhao, Shengyu and Liu, Zhijian and Lin, Ji and Zhu, Jun-Yan and Han, Song},
+  booktitle = {NeurIPS}, year = {2020}, url = {https://arxiv.org/abs/2006.10738}
+}
+@inproceedings{miyato2018projection,
+  title = {{cGANs} with Projection Discriminator},
+  author = {Miyato, Takeru and Koyama, Masanori},
+  booktitle = {ICLR}, year = {2018}, url = {https://arxiv.org/abs/1802.05637}
+}
+@inproceedings{mao2019msgan,
+  title = {Mode Seeking Generative Adversarial Networks for Diverse Image Synthesis},
+  author = {Mao, Qi and Lee, Hsin-Ying and Tseng, Hung-Yu and Ma, Siwei and Yang, Ming-Hsuan},
+  booktitle = {CVPR}, year = {2019}, url = {https://arxiv.org/abs/1903.05628}
+}
+@inproceedings{liu2020selfcond,
+  title = {Diverse Image Generation via Self-Conditioned {GANs}},
+  author = {Liu, Steven and Wang, Tongzhou and Bau, David and Zhu, Jun-Yan and Torralba, Antonio},
+  booktitle = {CVPR}, year = {2020}, url = {https://arxiv.org/abs/2006.16260}
+}
+@article{oquab2023dinov2,
+  title = {{DINOv2}: Learning Robust Visual Features without Supervision},
+  author = {Oquab, Maxime and others}, journal = {TMLR}, year = {2024}, url = {https://arxiv.org/abs/2304.07193}
+}
+@inproceedings{radford2021clip,
+  title = {Learning Transferable Visual Models From Natural Language Supervision},
+  author = {Radford, Alec and others}, booktitle = {ICML}, year = {2021}, url = {https://arxiv.org/abs/2103.00020}
+}
+@misc{bfl2025flux2klein,
+  title = {{FLUX.2 [klein] 4B}}, author = {{Black Forest Labs}}, year = {2025},
+  note = {Used to render the training datasets}, url = {https://huggingface.co/black-forest-labs/FLUX.2-klein-4B}
 }
 ```
 
